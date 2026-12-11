@@ -58,12 +58,9 @@ impl DiskFormatUpgrade for AddHistoryNodes {
     ) -> Result<(), CancelFormatChange> {
         info!("Running history node db upgrade");
 
-        // Clear current data if it exists
-        let mut batch_for_delete = DiskWriteBatch::new();
-        batch_for_delete.clear_history_nodes(zebra_db);
-        zebra_db
-            .write_batch(batch_for_delete)
-            .expect("unexpected database write failure");
+        // Existing nodes are not cleared: blocks committed while this upgrade runs write their own
+        // nodes above `initial_tip_height`, and clearing them would leave gaps. Nodes are
+        // deterministic, so rewriting a node that already exists stores the same value.
 
         let history_tree = zebra_db.history_tree();
 

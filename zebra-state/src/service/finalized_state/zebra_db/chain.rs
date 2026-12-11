@@ -296,18 +296,13 @@ impl ZebraDb {
         self.history_node_cf().zs_get(&index)
     }
 
-    /// Returns the last history node index.
+    /// Returns the largest history node index in the database.
+    ///
+    /// Keys sort by consensus branch ID, so this is not necessarily the most recent upgrade.
     pub fn last_history_node_index(&self) -> Option<HistoryNodeIndex> {
         self.history_node_cf()
             .zs_last_key_value()
             .map(|(index, _)| index)
-    }
-
-    /// Returns the last history node.
-    pub fn last_history_node(&self) -> Option<Entry> {
-        self.history_node_cf()
-            .zs_last_key_value()
-            .map(|(_, entry)| entry)
     }
 
     // Value pool methods
@@ -353,31 +348,6 @@ impl DiskWriteBatch {
         let history_node_cf = db.history_node_cf().with_batch_for_writing(self);
 
         let _ = history_node_cf.zs_insert(&index, &node);
-    }
-
-    /// Removes all history nodes from the database.
-    ///
-    /// Should only be used for debug and database upgrade.
-    pub fn clear_history_nodes(&mut self, db: &ZebraDb) {
-        // Keys sort by the network upgrade's variant index, then by node index, so this range
-        // covers every possible key, whatever the current tip's network upgrade is.
-        let from = HistoryNodeIndex {
-            upgrade: NetworkUpgrade::Genesis,
-            index: 0,
-        };
-        let last = HistoryNodeIndex {
-            upgrade: NetworkUpgrade::iter()
-                .next_back()
-                .expect("there is at least one network upgrade"),
-            index: u32::MAX,
-        };
-
-        // `zs_delete_range` doesn't delete its upper bound, so delete it separately.
-        let _ = db
-            .history_node_cf()
-            .with_batch_for_writing(self)
-            .zs_delete_range(&from, &last)
-            .zs_delete(&last);
     }
 
     /// Legacy method: Deletes the range of history trees at the given [`Height`]s.

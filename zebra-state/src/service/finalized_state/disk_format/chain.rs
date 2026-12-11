@@ -217,32 +217,27 @@ impl FromDisk for BlockInfo {
     }
 }
 
-impl IntoDisk for NetworkUpgrade {
-    type Bytes = Vec<u8>;
-
-    fn as_bytes(&self) -> Self::Bytes {
-        bincode::DefaultOptions::new()
-            .serialize(self)
-            .expect("serialization to vec doesn't fail")
-    }
-}
-
-impl FromDisk for NetworkUpgrade {
-    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
-        bincode::DefaultOptions::new()
-            .deserialize(bytes.as_ref())
-            .expect("deserialization format should match the serialization format used by IntoDisk")
-    }
-}
+/// The size of a [`HistoryNodeIndex`] database key: a big-endian consensus branch ID followed by
+/// a big-endian node index.
+///
+/// The key uses the consensus branch ID instead of the [`NetworkUpgrade`] enum variant index,
+/// because branch IDs are fixed by the protocol, but variant indexes change whenever an upgrade is
+/// inserted into the enum.
+pub const HISTORY_NODE_INDEX_DISK_BYTES: usize = 8;
 
 impl IntoDisk for HistoryNodeIndex {
-    type Bytes = Vec<u8>;
+    type Bytes = [u8; HISTORY_NODE_INDEX_DISK_BYTES];
 
     fn as_bytes(&self) -> Self::Bytes {
-        let mut bytes = Vec::new();
+        let branch_id: u32 = self
+            .upgrade
+            .branch_id()
+            .expect("history nodes only exist from Heartwood onward, and those upgrades have branch IDs")
+            .into();
 
-        bytes.extend(self.upgrade.as_bytes());
-        bytes.extend(self.index.to_le_bytes());
+        let mut bytes = [0; HISTORY_NODE_INDEX_DISK_BYTES];
+        bytes[..4].copy_from_slice(&branch_id.to_be_bytes());
+        bytes[4..].copy_from_slice(&self.index.to_be_bytes());
 
         bytes
     }
@@ -250,13 +245,19 @@ impl IntoDisk for HistoryNodeIndex {
 
 impl FromDisk for HistoryNodeIndex {
     fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
-        let bytes = bytes.as_ref();
+        let bytes: [u8; HISTORY_NODE_INDEX_DISK_BYTES] = bytes
+            .as_ref()
+            .try_into()
+            .expect("IntoDisk always writes HISTORY_NODE_INDEX_DISK_BYTES-byte keys");
+        let (branch_id, index) = bytes.split_at(4);
 
-        let (upgrade, index) = bytes.split_at(bytes.len() - 4);
+        let branch_id =
+            u32::from_be_bytes(branch_id.try_into().expect("split_at(4) gives 4 bytes"));
 
         Self {
-            upgrade: NetworkUpgrade::from_bytes(upgrade),
-            index: u32::from_le_bytes(index.try_into().expect("slice is 4 bytes")),
+            upgrade: NetworkUpgrade::try_from(branch_id)
+                .expect("IntoDisk only writes branch IDs of known network upgrades"),
+            index: u32::from_be_bytes(index.try_into().expect("split_at(4) leaves 4 bytes")),
         }
     }
 }

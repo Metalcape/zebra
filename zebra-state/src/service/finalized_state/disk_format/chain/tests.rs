@@ -123,3 +123,34 @@ fn history_tree_parts_round_trips_current_width() {
     assert_eq!(parsed.current_height, Height(9));
     assert_eq!(parsed.as_bytes(), bytes);
 }
+
+/// History node keys must round-trip for every network upgrade that has a chain history tree.
+#[test]
+fn history_node_index_round_trips() {
+    let _init_guard = zebra_test::init();
+
+    for upgrade in NetworkUpgrade::iter().filter(|u| *u >= NetworkUpgrade::Heartwood) {
+        for index in [0, 1, 0x0102_0304, u32::MAX] {
+            let key = HistoryNodeIndex { upgrade, index };
+
+            assert_eq!(HistoryNodeIndex::from_bytes(key.as_bytes()), key);
+        }
+    }
+}
+
+/// The history node key format must not change: it is the consensus branch ID followed by the
+/// node index, both big-endian.
+#[test]
+fn history_node_index_disk_format_is_stable() {
+    let _init_guard = zebra_test::init();
+
+    let key = HistoryNodeIndex {
+        upgrade: NetworkUpgrade::Nu5,
+        index: 0x0102_0304,
+    };
+
+    assert_eq!(
+        key.as_bytes(),
+        [0xc2, 0xd6, 0xd0, 0xb4, 0x01, 0x02, 0x03, 0x04],
+    );
+}

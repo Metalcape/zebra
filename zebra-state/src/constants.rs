@@ -46,7 +46,8 @@ const DATABASE_FORMAT_VERSION: u64 = 30;
 ///
 /// Version history:
 /// - 30.1.0: add the `history_node` column family, which stores every chain history MMR node
-///   (ZIP-221) indexed by network upgrade and node position, so Zebra can serve FlyClient proofs.
+///   (ZIP-221) keyed by the network upgrade's consensus branch ID and the node position, so Zebra
+///   can serve FlyClient proofs.
 ///   The nodes are backfilled from existing blocks by an in-place minor upgrade.
 /// - 30.0.0: reuse v29 caches without rewriting historical value pools or block info.
 ///   New records support the Future Dev and Legal Defense Fund Lockbox. Keep a separate
