@@ -1,6 +1,6 @@
 [package]
 name = "zebra-rpc"
-version = "7.0.0"
+version = "24.0.0"
 authors.workspace = true
 description = "A Zebra JSON Remote Procedure Call (JSON-RPC) interface"
 license.workspace = true
@@ -24,8 +24,6 @@ categories = [
 exclude = ["*.proto"]
 
 [features]
-tx_v6 = ["zebra-chain/tx_v6", "zebra-state/tx_v6", "zebra-consensus/tx_v6"]
-
 # Production features that activate extra dependencies, or extra features in
 # dependencies
 
@@ -43,7 +41,7 @@ proptest-impl = [
 
 
 [dependencies]
-chrono = { workspace = true, features = ["clock", "std"] }
+chrono = { workspace = true }
 futures = { workspace = true }
 
 jsonrpsee = { workspace = true, features = ["server"] }
@@ -51,16 +49,24 @@ jsonrpsee-types = { workspace = true }
 jsonrpsee-proc-macros = { workspace = true }
 hyper = { workspace = true }
 http-body-util = { workspace = true }
+bytes = { workspace = true }
+memchr = { workspace = true }
 semver = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_with = { workspace = true, features = ["hex"] }
 indexmap = { workspace = true, features = ["serde"] }
 derive-getters = { workspace = true, features = ["auto_copy_getters"] }
 derive-new = { workspace = true }
+thiserror = { workspace = true }
+lazy_static = { workspace = true }
+strum = { workspace = true }
+strum_macros = { workspace = true }
 
 # RPC endpoint basic auth
 base64 = { workspace = true }
 rand = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
 
 # Error handling
 color-eyre = { workspace = true }
@@ -91,30 +97,28 @@ openrpsee = { workspace = true }
 phf = { workspace = true, features = ["macros"] }
 schemars = { workspace = true }
 
+orchard = { workspace = true }
+sapling-crypto = { workspace = true }
+
 zcash_address = { workspace = true }
-zcash_keys = { workspace = true }
-zcash_primitives = { workspace = true, features = ["transparent-inputs"] }
+zcash_keys = { workspace = true, features = ["orchard", "sapling"] }
+zcash_primitives = { workspace = true, features = ["transparent-inputs", "non-standard-fees"] }
 zcash_protocol = { workspace = true }
 zcash_script = { workspace = true }
 zcash_transparent = { workspace = true }
 
 # For the `gethistorynode` RPC method
 zcash_history.workspace = true
-sapling-crypto = { workspace = true }
 
 # Test-only feature proptest-impl
 proptest = { workspace = true, optional = true }
 
-zebra-chain = { path = "../zebra-chain", version = "7.0.0", features = [
-    "json-conversion",
-] }
-zebra-consensus = { path = "../zebra-consensus", version = "6.0.0" }
-zebra-network = { path = "../zebra-network", version = "6.0.0" }
-zebra-node-services = { path = "../zebra-node-services", version = "5.0.0", features = [
-    "rpc-client",
-] }
-zebra-script = { path = "../zebra-script", version = "6.0.1" }
-zebra-state = { path = "../zebra-state", version = "6.0.0" }
+zebra-chain = { path = "../zebra-chain", version = "19.0.0" }
+zebra-consensus = { path = "../zebra-consensus", version = "23.0.0" }
+zebra-network = { path = "../zebra-network", version = "20.0.0" }
+zebra-node-services = { path = "../zebra-node-services", version = "18.0.0" }
+zebra-script = { path = "../zebra-script", version = "19.0.0" }
+zebra-state = { path = "../zebra-state", version = "21.0.0" }
 
 [build-dependencies]
 openrpsee = { workspace = true }
@@ -122,30 +126,29 @@ tonic-prost-build = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
-bytes = { workspace = true }
 http-body = { workspace = true }
 insta = { workspace = true, features = ["redactions", "json", "ron"] }
+anyhow = { workspace = true }
 tempfile = { workspace = true }
 
 proptest = { workspace = true }
 
-thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "tracing", "test-util"] }
 
-zebra-chain = { path = "../zebra-chain", version = "7.0.0", features = [
+zebra-chain = { path = "../zebra-chain", features = [
     "proptest-impl",
 ] }
-zebra-consensus = { path = "../zebra-consensus", version = "6.0.0", features = [
+zebra-consensus = { path = "../zebra-consensus", features = [
     "proptest-impl",
 ] }
-zebra-network = { path = "../zebra-network", version = "6.0.0", features = [
+zebra-network = { path = "../zebra-network", features = [
     "proptest-impl",
 ] }
-zebra-state = { path = "../zebra-state", version = "6.0.0", features = [
+zebra-state = { path = "../zebra-state", features = [
     "proptest-impl",
 ] }
 
-zebra-test = { path = "../zebra-test", version = "3.0.0" }
+zebra-test = { path = "../zebra-test" }
 
 [lints]
 workspace = true

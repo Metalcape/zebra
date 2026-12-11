@@ -15,11 +15,11 @@ use tempfile::TempDir;
 
 use zebra_chain::{
     block::{Height, HeightDiff, TryIntoHeight},
-    parameters::Network,
-    transparent::MIN_TRANSPARENT_COINBASE_MATURITY,
+    parameters::{constants::MAX_BLOCK_REORG_HEIGHT, Network},
 };
 use zebra_consensus::MAX_CHECKPOINT_HEIGHT_GAP;
 use zebra_node_services::rpc_client::RpcRequestClient;
+use zebra_rpc::server::OPENED_RPC_ENDPOINT_MSG;
 use zebra_state::state_database_format_version_in_code;
 use zebra_test::{
     args,
@@ -35,7 +35,7 @@ use crate::common::{
 };
 
 use super::{
-    config::testdir,
+    config::{read_listen_addr_from_logs, testdir},
     failure_messages::{
         PROCESS_FAILURE_MESSAGES, ZEBRA_CHECKPOINTS_FAILURE_MESSAGES, ZEBRA_FAILURE_MESSAGES,
     },
@@ -57,10 +57,7 @@ pub async fn run(network: Network) -> Result<()> {
     let test_type = UpdateZebraCachedStateWithRpc;
     let test_name = "zebra_checkpoints_test";
 
-    // Skip the test unless the user supplied the correct cached state env vars
-    let Some(zebrad_state_path) = test_type.zebrad_state_path(test_name) else {
-        return Ok(());
-    };
+    let zebrad_state_path = TestType::zebrad_state_path(test_name, &network)?;
 
     tracing::info!(
         ?network,
@@ -70,14 +67,7 @@ pub async fn run(network: Network) -> Result<()> {
     );
 
     // Sync zebrad to the network chain tip
-    let (mut zebrad, zebra_rpc_address) = if let Some(zebrad_and_address) =
-        spawn_zebrad_for_rpc(network.clone(), test_name, test_type, true)?
-    {
-        zebrad_and_address
-    } else {
-        // Skip the test, we don't have the required cached state
-        return Ok(());
-    };
+    let mut zebrad = spawn_zebrad_for_rpc(network.clone(), test_name, test_type, true)?;
 
     // Wait for the upgrade if needed.
     // Currently we only write an image for testnet, which is quick.
@@ -103,11 +93,8 @@ pub async fn run(network: Network) -> Result<()> {
         )?;
     }
 
-    let zebra_rpc_address = zebra_rpc_address.expect("zebra_checkpoints test must have RPC port");
-
     tracing::info!(
         ?network,
-        ?zebra_rpc_address,
         "spawned zebrad, waiting for it to load compiled-in checkpoints...",
     );
 
@@ -126,17 +113,12 @@ pub async fn run(network: Network) -> Result<()> {
 
     tracing::info!(
         ?network,
-        ?zebra_rpc_address,
         ?last_checkpoint,
         "found zebrad's current last checkpoint",
     );
 
-    tracing::info!(
-        ?network,
-        ?zebra_rpc_address,
-        "waiting for zebrad to open its RPC port...",
-    );
-    zebrad.expect_stdout_line_matches(format!("Opened RPC endpoint at {zebra_rpc_address}"))?;
+    tracing::info!(?network, "waiting for zebrad to open its RPC port...",);
+    let zebra_rpc_address = read_listen_addr_from_logs(&mut zebrad, OPENED_RPC_ENDPOINT_MSG)?;
 
     tracing::info!(
         ?network,
@@ -229,7 +211,7 @@ pub fn spawn_zebra_checkpoints_direct(
 
     let mut zebra_checkpoints = zebra_checkpoints_dir
         .spawn_zebra_checkpoints_child(arguments)?
-        .with_timeout(test_type.zebrad_timeout())
+        .with_timeout(test_type.zebrad_timeout())?
         .with_failure_regex_iter(
             zebra_checkpoints_failure_messages,
             zebra_checkpoints_ignore_messages,
@@ -400,7 +382,7 @@ pub fn wait_for_zebra_checkpoints_generation<
     test_type: TestType,
     show_zebrad_logs: bool,
 ) -> Result<(TestChild<TempDir>, TestChild<P>)> {
-    let last_checkpoint_gap = HeightDiff::from(MIN_TRANSPARENT_COINBASE_MATURITY)
+    let last_checkpoint_gap = HeightDiff::from(MAX_BLOCK_REORG_HEIGHT)
         + HeightDiff::try_from(MAX_CHECKPOINT_HEIGHT_GAP).expect("constant fits in HeightDiff");
     let expected_final_checkpoint_height =
         (zebra_tip_height - last_checkpoint_gap).expect("network tip is high enough");
@@ -445,6 +427,8 @@ pub fn wait_for_zebra_checkpoints_generation<
         );
 
         // zebra-checkpoints does not log anything when it finishes, it just prints checkpoints.
+        // It skips Zebra's rollback window, and the last checkpoint can be up to
+        // MAX_CHECKPOINT_HEIGHT_GAP below that boundary.
         //
         // We know that checkpoints are always less than 1000 blocks apart, but they can happen
         // anywhere in that range due to block sizes. So we ignore the last 3 digits of the height.

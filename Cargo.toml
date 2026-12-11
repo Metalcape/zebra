@@ -12,6 +12,26 @@ members = [
         "zebra-utils",
         "tower-batch-control",
         "tower-fallback",
+        "zebra-fuzz/fuzz",
+]
+
+# Keep fuzz-only features out of ordinary node builds. CI selects the full
+# workspace explicitly, while cargo-fuzz selects its own manifest.
+# Add new non-fuzz crates to both members and default-members so default
+# nextest, coverage, and lockfile checks continue to include them.
+default-members = [
+        "zebrad",
+        "zebra-chain",
+        "zebra-network",
+        "zebra-state",
+        "zebra-script",
+        "zebra-consensus",
+        "zebra-rpc",
+        "zebra-node-services",
+        "zebra-test",
+        "zebra-utils",
+        "tower-batch-control",
+        "tower-fallback",
 ]
 
 # Use the edition 2021 dependency resolver in the workspace, to match the crates
@@ -23,57 +43,57 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/ZcashFoundation/zebra"
 homepage = "https://zfnd.org/zebra/"
 keywords = ["zebra", "zcash"]
-rust-version = "1.85.1"
+rust-version = "1.91"
 edition = "2021"
 
 # `cargo release` settings
 
 [workspace.dependencies]
-incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
-orchard = "0.13"
-sapling-crypto = "0.7"
-zcash_address = "0.11"
-zcash_encoding = "0.4"
-zcash_history = "0.4"
-zcash_keys = "0.13"
-zcash_primitives = "0.27"
-zcash_proofs = "0.27"
-zcash_transparent = "0.7"
-zcash_protocol = "0.8"
-zip32 = "0.2"
+incrementalmerkletree = { version = "0.9", features = ["legacy-api"] }
+orchard = "=0.17.0-pre.0"
+# Used to build Orchard/Ironwood bundles in test helpers; must match orchard's version.
+nonempty = "0.11"
+sapling-crypto = "=0.10.0-pre.0"
+zcash_address = "=0.15.0-pre.1"
+zcash_history = "0.6.0"
+zcash_keys = "=0.18.0-pre.1"
+zcash_primitives = "=0.32.0-pre.1"
+zcash_proofs = "=0.32.0-pre.0"
+zcash_transparent = "=0.13.0-pre.1"
+zcash_protocol = "=0.12.0-pre.1"
 abscissa_core = "0.7"
-atty = "0.2.14"
 base64 = "0.22.1"
 bech32 = "0.11.0"
-bellman = "0.14"
+bellman = "0.15"
 bincode = "1.3"
 bitflags = "2.9"
 bitflags-serde-legacy = "0.1.1"
 bitvec = "1.0"
 blake2b_simd = "1.0"
 blake2s_simd = "1.0"
-bls12_381 = "0.8"
+bls12_381 = "0.9.2"
+bounded-vec = "0.9.0"
 bs58 = "0.5"
 byteorder = "1.5"
 bytes = "1.10"
-chrono = { version = "0.4.40", default-features = false }
+chrono = { version = "0.4.44", default-features = false, features = ["now"] }
 clap = "4.5"
 color-eyre = { version = "0.6.3", default-features = false }
-console-subscriber = "0.4"
+console-subscriber = "0.5"
 criterion = "0.5"
 crossbeam-channel = "0.5.14"
 derive-getters = "0.5"
 derive-new = "0.5"
 dirs = "6.0"
-ed25519-zebra = "4.0.3"
-elasticsearch = { version = "8.17.0-alpha.1", default-features = false }
-equihash = "0.3"
-ff = "0.13"
-futures = "0.3.31"
+ed25519-zebra = "5.0.0"
+equihash = { version = "0.3.1", features = ["unsafe-verifier"] }
+f4jumble = "0.1.2"
+futures = "0.3.32"
 futures-core = "0.3.31"
 futures-util = "0.3.31"
-group = "0.13"
-halo2 = "0.3"
+groth16 = "0.2.2"
+group = "0.14"
+halo2 = { package = "halo2_proofs", version = "0.4.2" }
 hex = "0.4.3"
 hex-literal = "0.4"
 howudoin = "0.1"
@@ -84,27 +104,27 @@ humantime = "2.2"
 humantime-serde = "1.1"
 hyper = "1.6"
 hyper-util = "0.1.11"
+imbl = "7.0.2"
 indexmap = "2.8"
 indicatif = "0.17"
 inferno = { version = "0.12", default-features = false }
 insta = "1.42"
 itertools = "0.14"
-jsonrpc = "0.18"
 jsonrpsee = "0.24.8"
 jsonrpsee-proc-macros = "0.24.9"
 jsonrpsee-types = "0.24.9"
-jubjub = "0.10"
+jubjub = "0.11"
 lazy_static = "1.4"
-libzcash_script = "0.1"
 log = "0.4.27"
+memchr = "2.8"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
+metrics-process = { version = "2.4", default-features = false }
+metrics-util = { version = "0.19", default-features = false }
 mset = "0.1"
-nix = "0.30"
-num-integer = "0.1.46"
+nix = "0.31"
 once_cell = "1.21"
 openrpsee = "0.1.0"
-ordered-map = "0.4.2"
 owo-colors = "4.2.0"
 phf = "0.12"
 pin-project = "1.1.10"
@@ -112,42 +132,44 @@ primitive-types = "0.12"
 proptest = "1.6"
 proptest-derive = "0.5"
 prost = "0.14"
-quote = "1.0.40"
-rand = "0.8.5"
-rand_chacha = "0.3"
-rand_core = "0.6"
+rand = "0.10"
+rand_chacha = "0.10"
+rand_core = "0.10"
 rayon = "1.10"
-reddsa = "0.5"
-redjubjub = "0.8"
+reddsa = "0.6.1"
+redjubjub = "0.9"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false }
 ripemd = "0.1"
-rlimit = "0.10"
-rocksdb = { version = "0.22", default-features = false }
-secp256k1 = "0.29"
+rlimit = "0.11"
+# `bindgen-runtime` is a rocksdb default we must re-enable, or librocksdb-sys fails to
+# load libclang when a second bindgen version is resolved (#11443).
+rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime"] }
+secp256k1 = "0.33"
 semver = "1.0.26"
-sentry = { version = "0.47", default-features = false }
+sentry = { version = "0.49", default-features = false }
 serde = "1.0.219"
 serde-big-array = "0.5"
 serde_json = "1.0.140"
 serde_with = "3.12"
-serde_yml = "0.0"
 sha2 = "0.10"
+siphasher = "1.0"
+sinsemilla = "0.2.1"
 schemars = "1"
 spandoc = "0.2"
-static_assertions = "1.1"
-structopt = "0.3"
-syn = "2.0.100"
+anyhow = "1.0"
+strum = "0.27"
+strum_macros = "0.27"
+subtle = { version = "2.6", default-features = false }
 tap = "1.0.1"
 tempfile = "3.20"
 thiserror = "2.0"
 thread-priority = "1.2"
-tinyvec = "1.9"
 tokio = "1.44"
 tokio-stream = "0.1.17"
 tokio-test = "0.4"
 tokio-util = "0.7.14"
-toml = "0.9.5"
+toml = "1.0"
 tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
@@ -158,20 +180,23 @@ tracing = "0.1.41"
 tracing-appender = "0.2"
 tracing-error = "0.2"
 tracing-flame = "0.2"
-tracing-futures = "0.2.5"
+tracing-log = "0.2"
 tracing-journald = "0.3"
 tracing-subscriber = "0.3.19"
 tracing-test = "0.2.4"
-tracing-opentelemetry = "0.29"
-opentelemetry = "0.28"
-opentelemetry_sdk = "0.28"
-opentelemetry-otlp = "0.28"
+tracing-opentelemetry = "0.32"
+opentelemetry = "0.31"
+opentelemetry_sdk = "0.31"
+opentelemetry-otlp = "0.31"
 uint = "0.10"
 vergen-git2 = { version = "9", default-features = false }
-x25519-dalek = "2.0.1"
-zcash_note_encryption = "0.4.1"
-zcash_script = "0.4.4"
-config = { version = "0.15.14", features = ["toml"] }
+x25519-dalek = "3.0.0"
+zcash_note_encryption = "0.5.1"
+zcash_script = "=0.7.0-pre.0"
+# The Bonsai signature scheme of post-quantum transparent inputs. The exact pin keeps a later
+# release candidate from changing which signatures verify.
+zpq-blake2-160 = { version = "=0.4.0-rc.2", default-features = false }
+config = { version = "0.15.14", default-features = false, features = ["toml"] }
 which = "8.0.0"
 
 [workspace.metadata.release]
@@ -288,14 +313,14 @@ overflow-checks = false
 incremental = false
 codegen-units = 16
 
-# The advisory
-# https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-gq4h-3grw-2rhv
-# only reproduces reliably when the bundled libzcash_script C++ code is compiled
-# in release mode since it relies on a buffer to not be zeroed out (arrays in
-# C++ are usually zeroed out when allocated in debug mode). To reliably test
-# against that issue, and to also better simulate real-world usage of
-# libzcash_script, we enable optimizations for it in dev builds.
-[profile.dev.package.libzcash_script]
+[profile.dev.package.zpq-blake2-160]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+incremental = false
+codegen-units = 16
+
+[profile.dev.package.blake2]
 opt-level = 3
 debug-assertions = false
 overflow-checks = false
@@ -323,11 +348,38 @@ debug = "line-tables-only"
 # Disable debug info for dependencies to reduce binary size.
 debug = false
 
+[profile.ci-test]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+[profile.ci-test.build-override]
+# Keep external build scripts and proc-macros fast to compile on cold builds.
+opt-level = 0
+
+# Build workspace crates at opt-level 1 while external runtime dependencies inherit
+# opt-level 3 (and debug = false) from `release`, avoiding a `package."*"` override
+# that would take precedence over `build-override`.
+[profile.ci-test.package]
+zebrad = { opt-level = 1 }
+zebra-chain = { opt-level = 1 }
+zebra-network = { opt-level = 1 }
+zebra-state = { opt-level = 1 }
+zebra-script = { opt-level = 1 }
+zebra-consensus = { opt-level = 1 }
+zebra-rpc = { opt-level = 1 }
+zebra-node-services = { opt-level = 1 }
+zebra-test = { opt-level = 1 }
+zebra-utils = { opt-level = 1 }
+tower-batch-control = { opt-level = 1 }
+tower-fallback = { opt-level = 1 }
+zebra-fuzz-targets = { opt-level = 1 }
+
 [workspace.lints.rust]
 # The linter should ignore these expected config flags/values
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(tokio_unstable)', # Used by tokio-console
-    'cfg(zcash_unstable, values("zfuture", "nu6.1", "nu7", "zip235"))' # Used in Zebra and librustzcash
+    'cfg(zcash_unstable, values("zfuture", "nu6.1"))' # Used in Zebra and librustzcash
 ] }
 
 # High-risk code
@@ -341,6 +393,12 @@ future_incompatible = { level = "warn", priority = -1 }
 
 # Documentation
 missing_docs = "warn"
+
+[workspace.lints.cargo]
+# `zebrad` keeps `console-subscriber` (used only with `--cfg tokio_unstable`) and `zebra-utils`
+# (built only for its `zebra-checkpoints` binary) as optional dependencies that this lint can't
+# see being used, and it can't be allowed for one dependency.
+unused_dependencies = "allow"
 
 [workspace.lints.clippy]
 # Async code
@@ -369,6 +427,10 @@ print_stderr = "warn"
 
 # Code styles we want to accept
 try_err = "allow"
+
+# Rust 1.100 lints `field: field` in code generated by derive macros like thiserror and
+# derive-new. Remove once clippy is fixed: https://github.com/ZcashFoundation/zebra/issues/11605
+redundant_field_names = "allow"
 
 # Panics
 fallible_impl_from = "warn"

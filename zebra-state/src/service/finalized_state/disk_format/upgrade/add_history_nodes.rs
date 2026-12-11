@@ -12,7 +12,7 @@ use zebra_chain::{
     block::{Block, ChainHistoryBlockTxAuthCommitmentHash, Commitment, Height},
     history_tree::{HistoryTree, NonEmptyHistoryTree},
     parameters::{Network, NetworkUpgrade},
-    primitives::zcash_history::HistoryNodeIndex,
+    primitives::zcash_history::{BlockCommitmentTreeRoots, HistoryNodeIndex},
     serialization::BytesInDisplayOrder,
 };
 
@@ -122,6 +122,7 @@ impl DiskFormatUpgrade for AddHistoryNodes {
                 let height = Height(h);
                 let block = zebra_db
                     .block(HashOrHeight::Height(height))
+                    .expect("finalized blocks have complete primary data")
                     .expect("block at height between activation and tip must exist");
                 let sapling_root = zebra_db
                     .sapling_tree_by_height(&height)
@@ -131,20 +132,24 @@ impl DiskFormatUpgrade for AddHistoryNodes {
                     .orchard_tree_by_height(&height)
                     .expect("orchard tree at finalized height must exist")
                     .root();
+                let ironwood_root = zebra_db
+                    .ironwood_tree_by_height(&height)
+                    .expect("ironwood tree at finalized height must exist")
+                    .root();
+                let roots = BlockCommitmentTreeRoots {
+                    sapling: &sapling_root,
+                    orchard: &orchard_root,
+                    ironwood: &ironwood_root,
+                };
 
                 let nodes = match inner_tree {
-                    Some(ref mut t) => t.push(block, &sapling_root, &orchard_root).expect(
+                    Some(ref mut t) => t.push(block, roots).expect(
                         "pushing already finalized block into new history tree should succeed",
                     ),
                     None => {
                         inner_tree = Some(
-                            NonEmptyHistoryTree::from_block(
-                                &network,
-                                block,
-                                &sapling_root,
-                                &orchard_root,
-                            )
-                            .expect("history tree should exist post-Heartwood"),
+                            NonEmptyHistoryTree::from_block(&network, block, roots)
+                                .expect("history tree should exist post-Heartwood"),
                         );
                         let t = Option::<NonEmptyHistoryTree>::clone(&inner_tree).unwrap();
                         t.peaks().iter().map(|n| n.1.clone()).collect::<Vec<_>>()
@@ -260,6 +265,7 @@ impl DiskFormatUpgrade for AddHistoryNodes {
                 // Get the next block which contains the tree commitment
                 let next_block = zebra_db
                     .block(HashOrHeight::Height(Height(h + 1)))
+                    .expect("finalized blocks have complete primary data")
                     .expect("next block within upgrade range must exist");
 
                 // Update the inner tree with the new peaks after activation
@@ -288,8 +294,9 @@ impl DiskFormatUpgrade for AddHistoryNodes {
                 inner_tree =
                     update_inner_tree(zebra_db, inner_tree, &network, *upgrade, last_block_height);
                 let history_tree = HistoryTree::from(inner_tree);
-                if let Some(next_activation_block) =
-                    zebra_db.block(HashOrHeight::Height(next_activation_height))
+                if let Some(next_activation_block) = zebra_db
+                    .block(HashOrHeight::Height(next_activation_height))
+                    .expect("finalized blocks have complete primary data")
                 {
                     if let Err(e) = compare_hashes(
                         &network,

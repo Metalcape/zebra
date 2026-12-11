@@ -22,7 +22,7 @@ use zebra_chain::{
     block_info::BlockInfo,
     history_tree::{HistoryTree, NonEmptyHistoryTree},
     parameters::NetworkUpgrade,
-    primitives::zcash_history::{Entry, HistoryNodeIndex},
+    primitives::zcash_history::{BlockCommitmentTreeRoots, Entry, HistoryNodeIndex},
     serialization::ZcashSerialize as _,
     transparent,
     value_balance::ValueBalance,
@@ -200,13 +200,24 @@ impl ZebraDb {
 
         // Create temporary tree from block at height.
         // Use the previous one if we are at an activation height.
-        let block = self.block(HashOrHeight::Height(
-            Height::try_from(temp_tree_height.as_usize() as u32).ok()?,
-        ))?;
+        let block = self
+            .block(HashOrHeight::Height(
+                Height::try_from(temp_tree_height.as_usize() as u32).ok()?,
+            ))
+            .expect("blocks at or below the finalized tip have complete primary data")?;
         let sapling_root = self.sapling_tree_by_height(&temp_tree_height)?.root();
         let orchard_root = self.orchard_tree_by_height(&temp_tree_height)?.root();
-        let temp_tree =
-            HistoryTree::from_block(&network, block, &sapling_root, &orchard_root).ok()?;
+        let ironwood_root = self.ironwood_tree_by_height(&temp_tree_height)?.root();
+        let temp_tree = HistoryTree::from_block(
+            &network,
+            block,
+            BlockCommitmentTreeRoots {
+                sapling: &sapling_root,
+                orchard: &orchard_root,
+                ironwood: &ironwood_root,
+            },
+        )
+        .ok()?;
 
         // Get the peaks at the last block height covered by the tree,
         // which is that of the previous block.
@@ -348,23 +359,25 @@ impl DiskWriteBatch {
     ///
     /// Should only be used for debug and database upgrade.
     pub fn clear_history_nodes(&mut self, db: &ZebraDb) {
-        let tip = db.finalized_tip_height();
-        if tip.is_none() {
-            return;
-        }
-
-        let current_upgrade = NetworkUpgrade::current(&db.network(), tip.unwrap());
-        let history_node_cf = db.history_node_cf().with_batch_for_writing(self);
-
+        // Keys sort by the network upgrade's variant index, then by node index, so this range
+        // covers every possible key, whatever the current tip's network upgrade is.
         let from = HistoryNodeIndex {
-            upgrade: zebra_chain::parameters::NetworkUpgrade::Heartwood,
+            upgrade: NetworkUpgrade::Genesis,
             index: 0,
         };
-        let until_strictly_before = HistoryNodeIndex {
-            upgrade: current_upgrade,
+        let last = HistoryNodeIndex {
+            upgrade: NetworkUpgrade::iter()
+                .next_back()
+                .expect("there is at least one network upgrade"),
             index: u32::MAX,
         };
-        let _ = history_node_cf.zs_delete_range(&from, &until_strictly_before);
+
+        // `zs_delete_range` doesn't delete its upper bound, so delete it separately.
+        let _ = db
+            .history_node_cf()
+            .with_batch_for_writing(self)
+            .zs_delete_range(&from, &last)
+            .zs_delete(&last);
     }
 
     /// Legacy method: Deletes the range of history trees at the given [`Height`]s.
@@ -415,21 +428,24 @@ impl DiskWriteBatch {
         utxos_spent_by_block: HashMap<transparent::OutPoint, transparent::Utxo>,
         value_pool: ValueBalance<NonNegative>,
     ) -> Result<(), ValidateContextError> {
+        let calculate_value_change_error =
+            |value_balance_error| ValidateContextError::CalculateBlockChainValueChange {
+                value_balance_error,
+                height: finalized.height,
+                block_hash: finalized.hash,
+                transaction_count: finalized.transaction_hashes.len(),
+                spent_utxo_count: utxos_spent_by_block.len(),
+            };
+
         let block_value_pool_change = finalized
             .block
             .chain_value_pool_change(
                 &utxos_spent_by_block,
                 finalized.deferred_pool_balance_change,
+                &db.network(),
+                value_pool,
             )
-            .map_err(|value_balance_error| {
-                ValidateContextError::CalculateBlockChainValueChange {
-                    value_balance_error,
-                    height: finalized.height,
-                    block_hash: finalized.hash,
-                    transaction_count: finalized.transaction_hashes.len(),
-                    spent_utxo_count: utxos_spent_by_block.len(),
-                }
-            })?;
+            .map_err(calculate_value_change_error)?;
 
         let new_value_pool = value_pool
             .add_chain_value_pool_change(block_value_pool_change)

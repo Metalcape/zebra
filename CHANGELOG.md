@@ -1,25 +1,1011 @@
-# CHANGELOG
+# Changelog
 
-All notable changes to Zebra are documented in this file.
+All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) - 2026-12-11
+
+### Changed
+
+- From NU8 activation, mempool relay, mempool eviction, and `getblocktemplate` transaction selection apply [ZIP 317](https://zips.z.cash/zip-0317) Revision 3 ([zcash/zips#1553](https://github.com/zcash/zips/pull/1553)): transparent input logical actions divide by 160 bytes instead of 150 across all transaction versions, and V7 legacy transparent inputs ([ZIP 248](https://zips.z.cash/zip-0248)) include their 2-byte `TransparentSighashInfo`. A single-key post-quantum spend ([ZIP 273](https://zips.z.cash/zip-0273)) now counts 50 logical actions instead of 53.
+- Accepted the all-uppercase form of the Bech32 and Bech32m Sapling, TEX and Unified Address strings that `validateaddress`, `z_validateaddress` and the `mining.miner_address` setting already accept. Mixed-case strings are still rejected. These also now parse a Revision 0 Unified Address that holds a post-quantum P2SH receiver beside an Orchard receiver.
+
+### Fixed
+
+- Rejected trailing bytes after a transaction in `sendrawtransaction` and lightwalletd `SendTransaction` with deserialization error code `-22` instead of silently dropping them.
+- Fixed the authorizing data commitment of V7 transactions that spend transparent or post-quantum inputs, which [ZIP 248](https://zips.z.cash/zip-0248) now hashes under the `ZTxAuthTransH_v7` personalization. Their `authdigest` changes in `getrawtransaction`, `getblock` and `getblocktemplate`, and so do the block commitments of the NU8 blocks that contain them. NU8 is already active on Testnet, and Zebra 8.0.0-rc.0 rejects the first NU8 block that holds such a transaction and follows a separate chain from there, so upgrade from 8.0.0-rc.0. Testnet nodes that ran Zebra 7.x or 8.0.0-rc.0 past NU8 activation may need to delete their Testnet state and resync. This release still stops running on Mainnet after block 3,680,355, about 15 December.
+- Fixed a node abort when `invalidateblock` removes a block at or below the height where its chain last forked.
+
+## [Zebra 8.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.0) - 2026-12-10
+
+### Network Upgrade
+
+- Scheduled NU8 ([ZIP 280](https://zips.z.cash/zip-0280)) on public Testnet at block 4,726,000. Upgrade before this height to follow Testnet. NU8 activates V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) with explicit fees ([ZIP 2002](https://zips.z.cash/zip-2002)), post-quantum transparent spends ([ZIP 273](https://zips.z.cash/zip-0273) and [ZIP 274](https://zips.z.cash/zip-0274)), the removal of value from circulation ([ZIP 233](https://zips.z.cash/zip-0233)), and the closing of the Sapling pool to new value ([ZIP 219](https://zips.z.cash/zip-0219)). If your public Testnet configuration pins the previous activation schedule, remove the explicit activation table to inherit the updated defaults. If your mining address has only a Sapling receiver, configure a transparent or Orchard receiver before restarting. The zcashd-compat sidecar does not support NU8, so its `zcashd` stops following Testnet at this height ([#12819](https://github.com/ZcashFoundation/zebra/issues/12819)).
+
+### Breaking Changes
+
+- On a network with an NU8 activation height, Zebra refuses to start if `mining.miner_address` is a Sapling address, or a Unified Address with no Orchard or transparent receiver, even before NU8 activates. From NU8, the draft [ZIP 219](https://zips.z.cash/zip-0219) closes the Sapling pool to coinbase outputs, so block templates no longer pay a Sapling receiver. A Unified Address is paid at its Orchard receiver, into the Ironwood pool, or else at its transparent receiver, where `mining.miner_memo` has no effect. Use a Unified Address with an Orchard receiver to keep mining to a shielded address.
+- Changed block templates to have a V7 coinbase transaction ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8. It has no transparent input: its coinbase bundle has the block height and the miner data. Update mining software that reads `coinbasetxn.data` to parse V7 transactions from NU8, and software that finds coinbase transactions by `vin[0].coinbase` in `getblock` or `getrawtransaction` to use the new `coinbase` object of the transaction.
+
+### Added
+
+- Added the draft [ZIP 219](https://zips.z.cash/zip-0219) consensus rules, which close the Sapling pool to new value: from NU8, Zebra rejects transactions with a negative Sapling value balance, and coinbase transactions with Sapling outputs, in blocks and in the mempool.
+- Added `valuePoolDeltas` and `coinbase` to the V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) in `getrawtransaction` and verbose `getblock`. A V7 coinbase transaction has an empty `vin`, and its `coinbase` object has the block height, block subsidy, lockbox deposits and miner data.
+- Added the Future Dev and Legal Defense Fund (FDLDF) lockbox ([ZIP 1018](https://zips.z.cash/zip-1018)) to custom networks. Their funding streams accept a `FutureDevAndLegalDefenseFund` receiver without addresses, Zebra tracks the lockbox balance, and V7 coinbase templates include the deposits.
+- Reported the FDLDF lockbox balance in getblockchaininfo and verbose getblock, and its per-block contribution in getblocksubsidy.
+- Added verification of post-quantum (PQ) transparent spends ([ZIP 273](https://zips.z.cash/zip-0273)) with Bonsai signatures ([ZIP 274](https://zips.z.cash/zip-0274)) from NU8, in blocks and in the mempool. Verbose `getrawtransaction` and `getblock` list PQ inputs and outputs in `pqvin` and `pqvout`, and `getaddressbalance`, `getaddresstxids` and `getaddressutxos` accept PQ lookup strings beside transparent addresses. `z_validateaddress` reports a Unified Address with a PQ receiver as valid. Two parts of the ZIP 273 relay policy are not applied yet: the mempool does not accept a PQ input that spends an output of an unmined transaction, so a wallet has to wait for the first PQ payment to be mined before it spends its output, and it has no 320,000-byte limit on the size of a transaction.
+- Added V7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)) from NU8, in blocks and in the mempool, including transactions that remove value from circulation ([ZIP 233](https://zips.z.cash/zip-0233)).
+
+### Changed
+
+- The mempool applies relay policy to post-quantum (PQ) transparent spends from NU8: it rejects a PQ input script above 166,912 bytes and a PQ output below 57 zatoshis as non-standard, and counts the signature checks of PQ inputs in the 4,000-sigop limit, also for a transaction without legacy inputs. The legacy scriptSig size and push-only limits do not apply to PQ inputs. The ZIP 317 conventional fee counts PQ inputs and outputs, so a single-key PQ spend pays for 53 logical actions.
+- Upgraded the state database format to v30, which stores the Future Dev and Legal Defense Fund (FDLDF) lockbox balance and post-quantum transparent coins. Zebra moves an existing v29 state to `state/v30` on first start, without a resync. Downgrading is not supported: earlier releases can't use the v30 state, so we advise backing up the v29 state before upgrading. Upgrading directly from Zebra 6.x needs a full resync. Upgrade programs that read the database directly, such as Zaino and Zallet, together with Zebra.
+- The mempool no longer penalizes a peer that relays a transaction with the consensus branch ID of a later network upgrade that has no activation height on this network, such as NU8 on Mainnet, because another node can activate it before this release does.
+- This release stops around 15 December 2026, 19:00 UTC, after Mainnet block 3,680,355, about a day after 7.3.0. It logs an end of support warning for the last day, from about 14 December (after block 3,676,899). Upgrade to the next release before it stops.
+- Zebra advertises network protocol version 170200, and from NU8 it disconnects peers below 170200 on Testnet and 170210 on Mainnet, as [ZIP 280](https://zips.z.cash/zip-0280) specifies.
+
+### Fixed
+
+- Re-added and dialed initial peers when a node stays without established outbound connections for the recovery interval, even if unreachable gossiped peers are still ready or being dialed.
+- Preserved the original error code and message when `generate` or `generatetoaddress` fails in its internal `getblocktemplate` or `submitblock` call, instead of returning code -1 with a formatted `ErrorObject` string.
+- Reported the finalized FD-LDF lockbox balance in `state.finalized.value_pool.fdldf` and included it in `state.finalized.chain_supply.total`.
+- Fixed `getaddressbalance`, `getaddresstxids` and `getaddressutxos` returning balances, transactions or outputs of a fork that Zebra dropped during the request ([#12788](https://github.com/ZcashFoundation/zebra/pull/12788)).
+- `invalidateblock` and `reconsiderblock` no longer reply before other RPC methods can see the new chain tip and balances ([#12802](https://github.com/ZcashFoundation/zebra/pull/12802)).
 
 ### Security
 
+- Updated `serde_json` to 1.0.157 to fix RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The second one let a client that is allowed to call the JSON-RPC server crash Zebra with a crafted request ([#12768](https://github.com/ZcashFoundation/zebra/pull/12768)).
+
+## [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0) - 2026-12-07
+
+### Added
+
+- Added the `mempool.reject_shielded_pools` setting (with `ZEBRA_MEMPOOL__REJECT_SHIELDED_POOLS` and the `zebrad start --reject-shielded-pool` flag), a list of the shielded pools (`sapling`, `orchard`, `ironwood`) whose transactions this node refuses to accept into its mempool, relay, or mine, and that the coinbase transactions it builds do not pay into.
+
+### Changed
+
+- Avoided caching and redialing inbound source ports, and suppressed outbound addresses for three hours after nonce reuse during startup or crawler handshakes ([#10622](https://github.com/ZcashFoundation/zebra/issues/10622)).
+- `getblock` verbosity 0, `getrawtransaction` verbosity 0, and indexer gRPC `GetBlock` now serve finalized blocks and transactions from stored bytes without deserializing and re-serializing them; responses are unchanged. In `state.requests` metrics these requests are now labelled `raw_block` and `any_chain_raw_transaction` instead of `block` and `any_chain_transaction`.
+- `z_gettreestate` (and lightwalletd `GetTreeState`/`GetLatestTreeState`) now reads only the block header instead of the full block, changing its `state.requests` metric label from `block` to `block_header`, and returns "the requested block is not in the main chain" instead of empty trees if an active pool tree vanishes between lookups.
+- Raised the ideal open file descriptor limit from 1024 to 16384 and added `LimitNOFILE=65536` to the example `zebrad.service` systemd unit so RocksDB and concurrent JSON-RPC/gRPC connections have ample file descriptor headroom ([#12661](https://github.com/ZcashFoundation/zebra/issues/12661)).
+- Enabled `TCP_NODELAY` on the indexer and lightwalletd gRPC servers to avoid Nagle and delayed-ACK stalls on small RPC responses.
+- Accelerate hex encoding and verbose transaction serialization for `getblocktemplate`, `getblock`, and `getrawtransaction` without changing output or errors.
+- Forwarded canonical JSON-RPC 2.0 requests and their responses through the HTTP compatibility middleware unchanged, and converted JSON-RPC 1.0 responses by splicing only their head and tail instead of re-parsing large results.
+- Changed the first peer cache update attempt to happen after `network.crawl_new_peer_interval` when no peer cache file exists yet and that interval is shorter than 20 seconds. Nodes with an existing cache file, default crawl interval, or failed initial attempt still wait 20 seconds.
+- This release is supported for 7 days, so it stops around 14 December 2026, after block 3,676,768, about 2 days earlier than 7.2.0. It logs an end of support warning for the last day, from about 13 December (after block 3,673,312). Upgrade to the next release before it stops.
+
+### Fixed
+
+- Fixed `/ready` returning 503 on a node at the chain tip while it waits for a slow block. A node that stops receiving blocks is now reported not ready after `ready_max_tip_age` (default 5 minutes).
+
+## [Zebra 7.2.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.2.0) - 2026-12-01
+
+This release gives miners work on a new block sooner: Zebra builds a block template as soon as a new block's proof of work is checked, rebuilds templates when the mempool verifies a transaction, and commits a solved template without validating it again. It adds compact block relay between Zebra nodes, off by default (`network.compact_block_relay`), JSON logs (`tracing.log_format`), and fixed JSON-RPC credentials (`rpc.rpc_user`), and lowers the mempool's minimum fee to 400 zatoshis per logical action. It also includes security fixes, so all node operators should upgrade. It is supported until around 17 December 2026, block 3,684,728; upgrade to the next release before then.
+
+### Breaking Changes
+
+- Changed OpenTelemetry trace sampling to follow the OpenTelemetry specification. `OTEL_TRACES_SAMPLER_ARG` is now a ratio between 0.0 and 1.0, and applies only when `OTEL_TRACES_SAMPLER` is set, for example `OTEL_TRACES_SAMPLER=traceidratio` and `OTEL_TRACES_SAMPLER_ARG=0.1` for 10% of traces. If you set `OTEL_TRACES_SAMPLER_ARG` to a percentage, set these two variables instead, or set `ZEBRA_TRACING__OPENTELEMETRY_SAMPLE_PERCENT`, which still takes a percentage.
+
+### Added
+
+- `getblockchaininfo` and verbose `getblock` responses include `nsmValueBalance`, the Network Sustainability Mechanism (NSM) value balance from NU7, with the block's change to it in `getblock`. It is not part of `chainSupply` or `valuePools`. As [ZIP 237](https://zips.z.cash/zip-0237) defines it, the balance after the block before NU7 activation is `INITIAL_NSM_VALUE_BALANCE`. ([#12325](https://github.com/ZcashFoundation/zebra/pull/12325))
+- Added static user and password authentication for the JSON-RPC server: set `rpc.rpc_user` with `rpc.rpc_password` or `rpc.rpc_password_file` to require fixed HTTP Basic credentials instead of the cookie. ([#12403](https://github.com/ZcashFoundation/zebra/pull/12403))
+- Added the `network.compact_block_relay` option, off by default. Zebra nodes that both set it advertise the service bit of the draft Compact Block Relay ZIP, and announce new blocks to each other as a header and short transaction IDs, and rebuild each block from their mempools instead of downloading its transactions again. Every rebuilt block is still verified like any other block. The `zebra.net.compact_block.admitted` and `zebra.net.compact_block.rebuilt` metrics count the announcements a node kept and the blocks it rebuilt from them.
+- Added the standard Prometheus process metrics, such as `process_resident_memory_bytes`, `process_open_fds`, and `process_cpu_seconds_total`, which Zebra samples every 15 seconds when the metrics endpoint is open or Sentry is active, except on Windows.
+- Added a description and unit for every Zebra metric, which the Prometheus endpoint shows as `# HELP` lines, and the metric catalog in `docker/observability/metrics-catalog.json`, which lists each metric's kind, unit, description, labels, and Prometheus series names.
+- Added the `commit` label to `zebrad_build_info`, and metrics that time each phase of block verification, checkpoint commits, block decoding, gossiped block downloads, block template building, the first template after a new tip, mined block announcements, and mempool cleanup, with `submitblock` outcome counts. They are exported as Prometheus histograms, so they can be aggregated across nodes.
+- Added the `tracing.log_format` option. Set it to `"json"`, or set `ZEBRA_TRACING__LOG_FORMAT=json`, to write one JSON object per line, which log collectors such as Google Cloud Logging, Azure Monitor, Grafana Loki, and Datadog read without a custom parser. In JSON mode a panic is written to standard error as one JSON line, whether or not `SENTRY_DSN` is set.
+
+### Changed
+
+- Store and announce verified transactions without waiting for the five-second mempool queue check on idle nodes ([#11376](https://github.com/ZcashFoundation/zebra/pull/11376)).
+- Lowered block and transaction verification latency by flushing proof and signature batches after 5 ms of idle input, while retaining the 100 ms maximum batch latency.
+- Note commitment trees are updated faster for blocks with many shielded outputs, which speeds up block commits and checkpoint sync. Zebra hashes each block's Orchard and Ironwood tree updates in batches, and prepares the hash tables they use in the background at startup, without delaying the RPC server ([#11846](https://github.com/ZcashFoundation/zebra/pull/11846)).
+- Verify new blocks on the best chain tip faster when their transactions are already in the mempool, so Zebra commits and relays them, and answers `submitblock`, with less delay. Zebra reuses the mempool's verification of those transactions, and only checks the rules that depend on the block for them, such as expiry heights and lock times. The `zebra.consensus.block.mempool_reuse.hit` and `miss` metrics count the transactions in new blocks that Zebra takes from the mempool's verification or verifies itself, and the `timeout` and `error` metrics count the mempool lookups that time out or fail.
+- Reduced `submitblock` latency for large blocks by decoding their transactions in parallel.
+- Gossip newly committed blocks to peers right away, instead of waiting 7 seconds before each one.
+- Decode large blocks received from peers in parallel, like submitted blocks.
+- Rebuild the mining block template when the mempool verifies a new transaction, at most once a second, instead of only every 5 seconds.
+- Build a coinbase-only block template on top of a new block from a peer as soon as its proof of work is checked, while its transactions are being verified, and serve it to miners as soon as the block is committed, without waiting for a template build. Miners never get a template on a block that is still being verified, and keep the previous template if the block is rejected.
+- Commit a block that was already validated as a block proposal, like a solved `getblocktemplate` template, without validating it again. Only its proof of work and time are checked.
+- Validate each new mining block template as a block proposal in the background, so a miner that submits it unchanged, apart from the nonce and solution, gets it committed without another validation.
+- Reduced the work Zebra does when Sentry is enabled: it no longer builds a Sentry span for every INFO-level span, such as one per inbound peer message. Zebra doesn't send Sentry traces, so these spans were never sent.
+- Stopped starting the Sentry session rotation and metrics flush threads when `SENTRY_DSN` is unset or the Sentry client is disabled.
+- Changed `rpc.request.duration_seconds` and `zcash.net.peer.handshake.duration_seconds` to Prometheus histograms: the endpoint now exports `_bucket` series for them instead of `quantile` series, so they can be aggregated across nodes. The supplied dashboards and alert rules already query the `_bucket` series.
+- Changed the `zcash.net.peers.missing_services` label from `remote_services`, the service bits the rejected peer sent, to `missing_service`, the required service it lacks, such as `NODE_NETWORK`. Removed the `cache` label, the peer cache file path, from `zcash.net.peers.initial` and `zcash.net.peers.cache`. The `seed` label of `zcash.net.peers.initial` now names only Zebra's default DNS seeders, and labels every other configured initial peer `custom`. Update dashboards and alerts that select on these labels.
+- Zebra caches successful transparent script verifications, so an input script verified when its transaction entered the mempool is not verified again when a block mines that transaction with the same spent outputs and network upgrade. A cache hit skips only that input's script. The cache is reported by the `zebra.consensus.cache.*` metrics with the `transparent_script` verifier label ([#11939](https://github.com/ZcashFoundation/zebra/pull/11939)).
+- Commit a solved `getblocktemplate` template without decoding its transactions again.
+- Updated the `libz-sys` build dependency to 1.1.33, clearing RUSTSEC-2026-0544. Zebra isn't affected: zebrad only uses it at build time, through `vergen-git2`, and never calls `gzprintf`.
+- Changed the metrics sent to Sentry when `SENTRY_DSN` is set: Zebra now sends every metric that the Prometheus endpoint exports, instead of a fixed list, once a minute. Counters send their increase, gauges their latest value when it changes and at least every 5 minutes, and histograms up to 20 values per set of labels as distributions. Each minute sends at most 1,500 metrics and at most 256 sets of labels per metric, and sends none while the Sentry SDK is still sending earlier data, so metrics never fill the queue they share with events, logs, and sessions. The new `zebrad.sentry.metrics.dropped.total` counter counts the values left out. Metrics also carry `chain.near_tip`, which is `true` when the node is near the chain tip.
+- Added the `chain_network_upgrade` label to `zcash.chain.tip.block_delay_seconds`, the network upgrade at the block's height. Sentry still receives each value's block height as the `chain.height` attribute.
+- Zebra now verifies transparent scripts with the Rust `zcash_script` interpreter instead of zcashd's C++ interpreter, and the `comparison-interpreter` feature is removed.
+- Updated `url` to 2.5.9, clearing RUSTSEC-2026-0592. Zebra isn't affected: neither Zebra nor its dependencies call `Url::origin()` ([#12577](https://github.com/ZcashFoundation/zebra/pull/12577)).
+- Changed `cargo binstall zebrad` so it no longer falls back to third-party QuickInstall builds on platforms without a release archive. `cargo binstall` does not check the Cosign signature or the build-provenance attestation of the release archive, so the install guide now says so and lists the verified manual download first.
+- Added the `siphasher` dependency, which the compact block encoding uses for short transaction IDs.
+- The `submitblock` RPC returns `inconclusive` for a block that is not verified and committed within 30 seconds, instead of waiting until the block is committed or dropped. Zebra keeps verifying the block, and commits and announces it if it is valid. A block whose parent never arrives used to wait for about a hundred blocks.
+- Changed the mempool to accept and relay transactions that pay at least 400 zatoshis per ZIP 317 logical action, with a minimum of 800 zatoshis per transaction, down from 1,000 per logical action and 2,000 per transaction. `getstandardfee` still recommends 1,000 zatoshis per logical action to wallets.
+- Updated `equihash` to 0.3.1 and enabled its accelerated verifier, which checks block proof-of-work faster, using AVX2 or NEON instructions when the CPU has them. Builds with the experimental `internal-miner` feature also solve Equihash faster.
+- Updated `zcash_primitives` to 0.31.1 and `zcash_transparent` to 0.11.1, which read and write Orchard proofs and transparent scripts in bulk instead of one byte at a time. This reduces the CPU cost of parsing and serializing transactions.
+- Updated `zcash_script` to 0.6.1, which renders the `asm` fields of verbose `getblock` and `getrawtransaction` responses without allocating a string per byte.
+- Orchard and Sapling proof verification is faster. Zebra now builds on the `halo2_proofs` 0.4.2, `pasta_curves` 0.6.4, `groth16` 0.2.2, `bls12_381` 0.9.2 and `pairing` 0.24.2 releases, which speed up the multi-scalar multiplications and pairings used to check proofs.
+- This release is supported for 16 days, so it stops around 17 December 2026, after block 3,684,728, the same block as Zebra 7.0.0 and about a week later than 7.1.0. It logs an end of support warning for the last 4 days, from about 13 December (after block 3,670,904). Upgrade to the next release before it stops.
+
+### Fixed
+
+- Avoid dropping compatible replacement peers at network upgrade activation when an outdated connection still occupies the same IPv4 address or IPv6 /64 connection slot ([#12109](https://github.com/ZcashFoundation/zebra/issues/12109)).
+- Fixed verbose `getblock` responses reporting each whole value pool balance as the block's `valueDelta` and `valueDeltaZat` when the parent block's balances were not found, for example after a reorg during the request. These fields are now omitted in that case. ([#12325](https://github.com/ZcashFoundation/zebra/pull/12325))
+- Fixed supplied Grafana panels, alert rules, and example queries that queried series Zebra doesn't export. The `ZebraHighErrorRate` alert now fires on block verification errors from `sync.block.error.count`, the errors dashboard shows signatures and shielded bundles in batches that failed verification, which the endpoint now exports at zero from startup so the first failures show in `rate()`, the observability README checks `zcash_chain_verified_block_height`, the `RPCHighLatency` alert ignores `getblocktemplate` long polls, and the `SlowHandshakes` alert fires when the p95 successful handshake takes over 2 seconds, below the 3 second handshake timeout. The RPC tracing dashboard now queries the span metrics that the supplied Jaeger configuration exports, so its panels are no longer empty, and its error panels show zero for methods with requests but no errors.
+- Decode the messages a peer sends after a message that Zebra ignores, such as one with an unknown command, without waiting for the peer to send more data.
+- Fixed a node that is syncing below a network upgrade banning honest peers that relay transactions for that upgrade. Without peers, the node could stop syncing just before the upgrade's activation height.
+- Fixed the mempool starting on Mainnet while the node is still far behind the network chain tip. Short sync batches from a node with few useful peers no longer turn it on, because the best tip must also be at most 125 minutes old, the same limit `getblocktemplate` applies. Test networks are unchanged.
+- Zebra no longer stalls its initial sync on pruned Zakura peers (Zakura 1.8.8 and later) that advertise `NODE_NETWORK` with `NODE_PRUNED`. It doesn't use them as new outbound peers while syncing, or as a source of historic blocks. Since mid-November, these peers made Mainnet syncs from genesis about 50% slower. Zebra also asks other peers up to two more times before dropping a chain tip that no peer answered, instead of restarting the sync.
+- Fixed OpenTelemetry tracing, which exported either every span or none from each node, because the process-long global span was the root of every trace. Each peer connection attempt, handshake, peer request, checkpoint verification, and RPC or gRPC request now starts its own trace, with any inbound or mempool request it makes inside it, and only WARN and ERROR log events are attached to spans. Long-running spans, such as the syncer and the peer crawler, are no longer exported.
+- Fixed `zebrad` aborting on an inbound connection within about two minutes of a Windows boot.
+- Fixed Docker containers failing to start when run as a non-root user (for example with `--user 10001:10001`), because the entrypoint aborted after it could not take ownership of the cache directory. The entrypoint now prepares directories only when it is running as root, so a non-root start relies on the directory's existing permissions. ([#12590](https://github.com/ZcashFoundation/zebra/pull/12590))
+- Fixed a peer delaying other node work, such as RPC responses, by sending a continuous stream of messages that need no reply. Peer connections now yield to the scheduler regularly while handling inbound messages.
+
+### Security
+
+- Ask another peer for a block after a peer answers `notfound` for it, wherever the `notfound` lists the block. Before this fix, peers that advertised a block and listed it after the first 1,000 entries of their `notfound` got every retry for it, and could stall sync below that block ([GHSA-65g4-c4v4-9rfq](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-65g4-c4v4-9rfq)).
+- Limit how many Orchard, Ironwood and Sapling proofs are verified one by one after a batch of proofs fails. Before this fix, peers could crash Zebra with a thread stack overflow by sending many transactions with invalid Orchard or Ironwood proofs ([GHSA-64rh-c68m-hq57](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-64rh-c68m-hq57)).
+- Fixed a denial of service where peers that advertised a block and never returned it could take every download of that block, and stop the node's sync. Once a peer fails to return a block, the peers that advertised it now take turns with the other peers ([GHSA-g9wm-xjq3-x3c2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9wm-xjq3-x3c2)).
+
+## [Zebra 7.1.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.1.0) - 2026-11-16
+
+This release fixes several security issues that let peers or RPC clients exhaust a node's memory or stall its initial sync. All node operators should upgrade. It is supported until around 10 December 2026; upgrade to the next release before then.
+
+### Breaking Changes
+
+- Remove the experimental `elasticsearch` feature, which exported finalized blocks to Elasticsearch and slowed down syncing. A config that still has `elasticsearch_url`, `elasticsearch_username`, or `elasticsearch_password` in the `[state]` section now fails to load: delete those fields.
+
+### Added
+
+- Added stack traces to Sentry error events, with Zebra's frames marked in-app, so Sentry can show suspect commits. Sentry now groups logged errors by stack trace, so existing issues may reappear as new ones ([#11855](https://github.com/ZcashFoundation/zebra/pull/11855)).
+- Added the `zcash.chain.tip.block_delay_seconds` histogram, which measures how long after its header time each new tip block is accepted, and sent it to Sentry as a distribution, with the block's height, when `SENTRY_DSN` is set. Metrics sent to Sentry also carry the network upgrade at the tip and the process uptime.
+- Added sync stall diagnosis. Sync restarts now log why they happened, block download and verify errors include a `kind`, and the "chain updates have stalled" warning includes the latest restart reason and the age of the oldest in-flight block. The new `sync.restart.count`, `sync.block.error.count`, and `sync.downloads.oldest_age_seconds` metrics are exported to Prometheus, and sent to Sentry once a minute when Sentry is enabled.
+- Added the verified block counts, the mempool size, and the database disk size to the metrics sent to Sentry once a minute when `SENTRY_DSN` is set, to help compare nodes.
+- Added memory metrics: the process's memory use and its share of available memory, the size of the non-finalized state, forks evicted, and the non-finalized backup restore. Official release builds send them to Sentry once a minute when `SENTRY_DSN` is set.
+
+### Changed
+
+- Disabled Nagle's algorithm (`TCP_NODELAY`) on peer connections, like zcashd does. This removes delays of 40ms or more when Zebra sends several small messages in a row, for example when it relays mempool transactions to zcashd peers.
+- RPC requests without valid cookie credentials now get an HTTP 401 response with a JSON-RPC error body instead of an empty reply ([#9190](https://github.com/ZcashFoundation/zebra/issues/9190)).
+- Block queue and commit spans no longer include whole verified-block payloads; compact height and hash context remains.
+- Routine state-service spans now use DEBUG, and per-input, per-transaction, and chain-tip getter spans use TRACE. INFO events and their fields are unchanged.
+- A node with no outbound peers and no peer addresses to try now resolves its DNS seeders, reloads its configured and cached peers, and retries peers that failed, at most once every 5 minutes, instead of staying without peers until it is restarted. It logs a warning each time ([#11807](https://github.com/ZcashFoundation/zebra/pull/11807)).
+- Zebra now starts with its cached peers when DNS resolution of the initial peers fails, instead of waiting for DNS to succeed ([#11807](https://github.com/ZcashFoundation/zebra/pull/11807)).
+- The mempool no longer scores V4 transactions that fail transparent script verification within the branch ID grace period around a network upgrade activation, because they may have been signed for the adjacent upgrade. Outside that window, script failures keep their misbehavior score.
+- Bound metric labels: `mempool.failed.verify.tasks.total` uses error kinds for `reason` (retaining `timeout`), `zebra.net.in.errors` uses error kinds for `error`, and handshake protocol-version labels use known versions or `other`. Update custom selectors that match full error messages or unknown protocol versions.
+- Stop sending requests to a peer that was banned, or made obsolete by a network upgrade, after Zebra selected it, including while waiting for its connection to become writable.
+- With `ephemeral = true`, `zebrad` no longer leaves empty directories in the temporary directory each time it starts.
+- Read-write nodes now report incomplete stored block bodies through block RPC and peer requests instead of serving empty or partial blocks.
+- Updated the `pulldown-cmark` build dependency to 0.13.6, clearing RUSTSEC-2026-0414 and RUSTSEC-2026-0433. Zebra isn't affected; it only runs the crate at build time, on the doc comments of its own protobuf files.
+- `zebrad` now stops at config load when a configured network upgrade height has no consensus branch ID in this build, instead of panicking at that upgrade's activation block. This only affects custom Testnet and Regtest configs ([#11482](https://github.com/ZcashFoundation/zebra/issues/11482)).
+- Updated the `libz-sys` build dependency to 1.1.31, clearing RUSTSEC-2026-0418. Zebra isn't affected: the leak needs `cc` 1.6.0 or later, and Zebra's lockfile uses `cc` 1.2.61.
+- Changed the log for a sync round that ends with an error without advancing the chain tip from INFO to WARN, so it reaches Sentry Logs and WARN-level alerts. The separate INFO `temporary error obtaining tips` and `temporary error extending tips` lines are gone, because the warning includes their error.
+- Zebra no longer gossips peer addresses as full nodes (`NODE_NETWORK`) when it never learned their services, and gossips an inbound peer's listener address with the services that peer advertised.
+- Unsolicited transactions from peers no longer interrupt block and transaction downloads, and Zebra only treats a peer as missing a block or transaction when the peer says so. A request for an exact transaction also matches its authorizing data, so a peer that serves a differently signed copy is treated as not having it.
+- Checkpoint sync commits blocks with transparent outputs faster.
+- Reduce CPU work when updating mempool rejection metrics.
+- Reduce build dependencies without changing node behavior.
+- This release is supported for 24 days instead of 8 weeks, so it stops around 10 December 2026, near block 3,662,944, and warns from about 3 December (block 3,638,752). Upgrade to the next release before then.
+
+### Fixed
+
+- Misbehavior score increments are no longer lost while earlier scores are being applied under load ([#10601](https://github.com/ZcashFoundation/zebra/issues/10601)).
+- Failed client connections to the tracing filter endpoint (built with the `filter-reload` feature) are now logged as warnings instead of errors, so they no longer create Sentry issues when Sentry is enabled.
+- Fixed the startup panic when the state database cannot be opened: it now shows the underlying error, and only blames another running zebrad process when the database lock is actually held. Other I/O errors, such as an unmounted, unwritable, or full cache directory, get their own message.
+- Fixed `zebrad tip-height` and `zebrad copy-state` leaving a `zebra-secondary_state-*` directory in the system temporary directory each time they ran. These directories are now removed on exit. Existing ones can be deleted safely when no zebrad command is running.
+- Improved how the non-finalized state tracks blocks from chain forks it no longer keeps.
+
+### Security
+
+- Keep a sync round going when a peer's reply to a sync discovery request includes blocks Zebra already has, and skip downloading those blocks ([GHSA-vw2c-5w35-x5q6](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-vw2c-5w35-x5q6)). Thanks to @AnticsDecoded for reporting the issue.
+- Check mempool transactions for unknown anchors and spent nullifiers before verifying their proofs, so transactions rejected by those checks no longer add work to the proof batches shared with block verification ([GHSA-2wx4-g5cf-32pf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-2wx4-g5cf-32pf)). Thanks to @Nathanbyarugaba and @SphereDonout for reporting these issues.
+- Stopped transparent address balance requests, including `getaddressbalance` RPCs and lightwalletd `GetTaddressBalance` calls, from copying the whole non-finalized chain. A recent block with many transparent outputs made each copy large, so concurrent balance requests could run the node out of memory ([GHSA-hj54-2mfv-4xg8](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-hj54-2mfv-4xg8)). Thanks to @saxenism for reporting the issue.
+- Stopped `getaddressutxos` and `getaddresstxids` requests from copying every recent UTXO and transaction of the requested addresses on each request ([GHSA-hj54-2mfv-4xg8](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-hj54-2mfv-4xg8)).
+- Update `ctutils` to 0.4.5 to fix RUSTSEC-2026-0385, non-constant-time mask generation and `u128` comparisons. Zebra holds no keys and uses the affected hashing and signature code on public data.
+- Update tokio to 1.54.1 to fix RUSTSEC-2026-0386, safe `AsyncFd` constructors that violate I/O safety. Zebra doesn't use `AsyncFd`.
+- The health endpoint serves one request per connection, closes connections that don't send their request headers within 5 seconds, and keeps at most 32 connections open, so slow or idle clients can't use up its connections.
+- Limit the memory a peer's block request can use: Zebra keeps at most 16 distinct block hashes from it before handling the request.
+- Prevent forged queued blocks from causing honest replacement peers to be penalized ([GHSA-7jvw-68q7-xfh4](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-7jvw-68q7-xfh4)). Thanks to @x15-eth for reporting the issue.
+- Release completed block downloads between sync rounds, and retry missing ancestors a limited number of times, including in rounds with no new tips or only one advertised hash.
+- Bound block downloads by the remaining sync lookahead capacity, reserving space for retries and the final checkpoint. Block hashes from different peers are interleaved, so one peer's response can't fill the download batch.
+- Keep unrelated block verification running when a peer serves an invalid block or a download fails, and retry blocks whose bodies fail validation. A sync round where the chain tip doesn't advance for 8 minutes now backs off without cancelling downloads. It counts under the `sync_step_timeout` reason of `sync.restart.count` and logs `no chain progress before the sync deadline` at INFO, not the WARN for a failed sync round. Tip progress during a pending request restarts the 8 minutes.
+- Time out stalled block-verifier readiness so downloaded blocks cannot remain pending indefinitely between sync rounds.
+- Ban peers that serve a requested block whose transactions don't match its header, such as a block with a rewritten coinbase height, and request the block again from another peer, so a peer can't stall initial sync by making Zebra drop a block it still needs ([GHSA-g9rc-89v4-hhvf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g9rc-89v4-hhvf), [GHSA-hvw5-x88g-2q8w](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-hvw5-x88g-2q8w)). Thanks to @x15-eth and @SphereDonout for reporting these issues.
+- Reject mempool transactions with more than 4,000 signature operations before verifying their scripts. Previously, a peer could keep the verification thread pool busy with transactions that Zebra verified in full before rejecting them as non-standard ([GHSA-423j-2vj4-j5x4](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-423j-2vj4-j5x4)). Thanks to @janneh2000 for reporting the issue.
+- Limit the memory of blocks waiting for checkpoint verification and of blocks waiting for their parent blocks, including blocks kept alive after their requests were cancelled or their commits failed. The syncer requests a block dropped from a full queue again without cancelling other downloads, and restarts the round if those downloads run out of retries. The `sync.block.error.count` metric counts these errors with the `queue_full` kind ([GHSA-8qxv-5f2c-452c](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-8qxv-5f2c-452c)). Thanks to @Maakai123, @DanielDerefaka, and @SphereDonout for reporting the issue.
+- Fix an initial sync halt where a peer could send forged blocks during the switch from checkpoint sync to full validation, so later blocks were never committed. Zebra now rejects those blocks and bans the peer that sent them ([GHSA-m44m-9r8r-r64j](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-m44m-9r8r-r64j)). Thanks to @unusualbyte for reporting the issue.
+- Limit the combined size of the non-finalized chain indexes to about 5–7 GB, so a long run of blocks filled with transparent outputs can't exhaust the node's memory. 16 GB of RAM is recommended. Past the limit, which ordinary Mainnet blocks don't reach, Zebra drops the lowest-work forks, and if the chains are still too large, it finalizes the best chain's oldest blocks early, keeping at least 100. While it does, Zebra can't follow a chain reorganization deeper than the blocks it kept. Test networks have a lower limit ([GHSA-j8gf-c4rj-6jv5](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-j8gf-c4rj-6jv5)).
+- Fix a denial of service where blocks with many transparent outputs made every non-finalized fork, and every finalized block, copy the created-output and address indexes of the whole non-finalized window, so a node ran out of memory and was killed again on every restart. Chain forks now share each block's outputs and address changes instead of copying them ([GHSA-j8gf-c4rj-6jv5](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-j8gf-c4rj-6jv5)). Thanks to Foundry Digital for reporting the issue.
+- Chain forks in the non-finalized state share their transaction, spend, and nullifier indexes instead of copying them, so blocks with many transactions or spends no longer multiply memory use by the number of forks ([GHSA-j8gf-c4rj-6jv5](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-j8gf-c4rj-6jv5)).
+- Reject mempool transactions with non-standard outputs, such as dust or oversized `OP_RETURN` data, before verifying their scripts and proofs.
+
+## [Zebra 7.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.0.0) - 2026-10-22
+
+This release supports the NU7 network upgrade on Mainnet, which activates at
+height 3,543,405. The notes below list the changes since [Zebra
+7.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.0.0-rc.0).
+If you are upgrading from Zebra 6.x, also read the 7.0.0-rc.0 notes, which
+include breaking configuration and RPC changes.
+
+Zebra 7 bumps the major database format version from v28 to v29 (if you upgraded
+to 7.0.0-rc.0, that has already happened). Zebra moves the existing v28 state to
+v29 on first start without resyncing, but Zebra 6.x cannot use the v29 database,
+so downgrading after the upgrade requires a full resync. We advise backing up
+the `state/v28` directory in `state.cache_dir` before upgrading from Zebra 6.x.
+
+### Breaking Changes
+
+- Peer connection, request, response, message, byte and handshake metrics no longer carry their per-peer `addr`, `remote_ip` or `user_agent` labels, and neither do `zcash.net.peers.initial` or `zcash.net.peers.cache`. `zebra.net.connection.state` now counts connections in each state, and `zcash.net.peers.version.connected` and `zcash.net.peers.version.obsolete` report only the most recent handshake. RPC metrics label unregistered method names as `unknown`, as does the `rpc.method` field of RPC tracing spans. Update dashboards and alerts that select or group by these labels; the bundled dashboards are updated.
+
+### Added
+
+- New [zcashd API Migration Guide](https://zebra.zfnd.org/user/zcashd-api-migration-guide.html) book page, recording which component owns each of the 135 RPC methods `zcashd` 6.20.0 registers, plus its ZMQ topics, REST interface, and notification hooks: whether Zebra or Zallet provides it, what replaces it, or why it was retired, with notes on how Zebra's responses differ from `zcashd`'s ([#11021](https://github.com/ZcashFoundation/zebra/issues/11021)). New [Running Zallet with Zebra](https://zebra.zfnd.org/user/zallet.html) page describing the `zebrad` build and configuration Zallet needs.
+- Added Sentry release health, with daily sessions per `zebrad` run that end as exited or crashed, and tagged Sentry events and logs with the network, the best chain tip height, and its network upgrade. Sync progress logs and a new log when the best chain tip changes network upgrade are now sent to Sentry Logs.
+- Activate NU7 on Mainnet at height 3,543,405, and advertise network protocol version 170190. Mainnet nodes must upgrade before the activation height to stay on the consensus chain. This release is supported for 8 weeks instead of 12, so it halts about 56 days after its estimated release height.
+
+### Changed
+
+- Empty discovery replies no longer trigger stalled-peer disconnections. Chain discovery rotates across peers that serve blocks instead of favoring fast empty responders. When those peers are busy, discovery waits up to 1.5 seconds and takes priority over queued downloads before falling back to other peers, avoiding sync pauses caused by idle peers that do not serve blocks ([#10910](https://github.com/ZcashFoundation/zebra/pull/10910)).
+- Shorten near-tip sync stalls by waiting for a busy peer that can serve a block instead of failing fast when every ready peer is missing it. Stuck peer connections that remain unready past the request timeout are dropped when the peer set is next polled, freeing their slots for other connections ([#11515](https://github.com/ZcashFoundation/zebra/pull/11515), [#11748](https://github.com/ZcashFoundation/zebra/issues/11748), [#11521](https://github.com/ZcashFoundation/zebra/pull/11521)).
+- Cap queued block-discovery requests at 16 and fall back to any ready peer when the queue is full. Report queued discovery requests in `zcash.net.peer_set.find_queued` and non-serving fallbacks in `zcash.net.peer_set.find_fallback` with `reason` labels `queue_full`, `no_serving_peer`, and `expired` ([#11532](https://github.com/ZcashFoundation/zebra/pull/11532)).
+- The `banned ip and removed banned peer addresses from address book` warning now logs the misbehavior `score` and the `reason` the peer was banned, such as the block or transaction verification error.
+- The `Opened metrics endpoint` log line is now written after the `zebrad.build.info` metric is registered, so a scrape that waits for that line always sees the version metric.
+- Updated `pasta_curves` to 0.6.1, which speeds up Orchard field arithmetic; CPU instruction requirements are unchanged.
+- Mined-block broadcasts no longer stall when peers disconnect or become ready in successive groups ([#11703](https://github.com/ZcashFoundation/zebra/issues/11703)).
+- Block adverts reach eligible busy peers without waiting for ordinary requests to become ready. Readiness waits for an eligible peer, retaining only the latest mined block while disconnected. Broadcasts acknowledge completed local writes; full queues, revoked connections, and write failures are not treated as successful delivery ([#11839](https://github.com/ZcashFoundation/zebra/pull/11839)).
+- A late reply to a cancelled request no longer makes Zebra treat a block or transaction as missing from that peer, which could stall syncing from a single peer.
+- Retry block requests using another source when one is available after a peer fails to return the block ([#11525](https://github.com/ZcashFoundation/zebra/pull/11525)).
+- Block downloads keep a useful hedged request alive after its sibling fails, preserve missing-block recovery when both copies fail or no peer delivers the block before the download deadline, and bound pending hedged downloads by the configured download concurrency limit.
+- Peers now receive an empty inventory reply when the mempool is empty instead of waiting for their request to time out, avoiding block relay delays of up to 6 seconds on single-peer Zebra links.
+- Stopped installing the Sentry tracing layer when Sentry is not configured, which removes per-span overhead from block verification and commit on nodes without a valid `SENTRY_DSN`.
+- `zebrad --version` now prints the full build version, including the git commit, for example `7.0.0-rc.0+git.6d1e414`. Builds without `git describe` metadata, such as the Docker images, now include the commit in their build version, which also appears in the `getinfo` RPC `build` field, the startup message, and the Sentry release name.
+- Changed zebrad log output for all nodes: a fatal error that stops zebrad is now logged at error level instead of warning, the message while waiting for the genesis block appears once a minute instead of every five seconds, and a new info log reports each time the best chain tip enters a different network upgrade. Update log-based alerts that match on these lines.
+- Updated the pinned zcashd-compat sidecar to [`zebra-compat-v1.3.0`](https://github.com/ZcashFoundation/zcashd/releases/tag/zebra-compat-v1.3.0), which follows the NU7 network upgrade. Earlier sidecar builds cannot follow Testnet past NU7 at height 4,465,026, or Mainnet past NU7 at height 3,543,405. `zcashd_source = "embedded"` and the installer's `split-binary` mode now download this build.
+
+### Removed
+
+- Removed the Docker options for zcashd-compat mode, since Zebra no longer publishes zcashd-compat Docker images: the `docker-split-containers` and `docker-supervised` modes and the `--zcashd-docker-image` flag of `scripts/install-zebra.sh`, the `runtime-zcashd-compat` Dockerfile stage, the `compat-docker-build` and `compat-docker-start` make targets, and the `ZCASHD_COMPAT_ENABLED` variable of the Docker entrypoint. Use the installer's `split-binary`, `supervised`, or `build-from-source` modes instead.
+
+### Fixed
+
+- The block gossip task no longer stalls when there are no ready peers, which could fill the mined block channel and make `submitblock` return errors for blocks that were committed ([#11475](https://github.com/ZcashFoundation/zebra/issues/11475)).
+- Zebra no longer gets stuck on a losing branch when many competing blocks arrive at once, as in Testnet minimum-difficulty bursts. Thanks to @tuan-phan and @SphereDonout ([#11133](https://github.com/ZcashFoundation/zebra/issues/11133)).
+- The mempool no longer bans peers that relay a transaction rejected for its lock time. Lock times are checked against the local tip, so a better-synced peer could relay a transaction that becomes valid one block later and be banned for 24 hours. Thanks to @sangsoo-osec for the report ([#11623](https://github.com/ZcashFoundation/zebra/issues/11623)).
+- `getinfo`, `getnetworkinfo` and `getpeerinfo` no longer stop responding, or block other RPC requests, while the node processes a large batch of gossiped peer addresses ([#11702](https://github.com/ZcashFoundation/zebra/pull/11702)).
+- Return an error instead of exiting when invalidateblock targets the root of the only non-finalized chain ([#11536](https://github.com/ZcashFoundation/zebra/issues/11536)).
+- Fixed Sentry dropping queued events and logs when `zebrad` shuts down, and titled Sentry panic issues with the panic message and a stack trace instead of a generic message, so that different panics are reported as different issues.
+
+### Security
+
+- The mempool per-peer inbound-download cap is now keyed on the peer's IP address instead of its full socket address, so a single host can no longer exceed the cap by opening connections from multiple source ports. This matches the inbound-block download cap ([#10685](https://github.com/ZcashFoundation/zebra/issues/10685)).
+- Fix an initial sync stall where a peer serving a forged checkpoint block body stopped the honest block from being downloaded again until restart ([GHSA-9hq5-pfgc-cx5h](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-9hq5-pfgc-cx5h)). Originally reported by @saxenism; independently re-discovered by @x15-eth, @manus-pi, @ouicate and Nathan Byarugaba.
+- Capped the number of transaction IDs the inbound service looks up per transaction request at `GETDATA_MAX_TRANSACTION_COUNT`, before the mempool lookup — matching the block request path, which was already capped at `GETDATA_MAX_BLOCK_COUNT` ([#10566](https://github.com/ZcashFoundation/zebra/issues/10566)).
+- `getaddresstxids` and `getaddressutxos` return an error instead of doing unbounded work when a query matches more than 100,000 results, and the address RPCs accept at most 10,000 addresses. Narrow the height range, or page with `startHeight` and `maxEntries` ([#10686](https://github.com/ZcashFoundation/zebra/issues/10686)).
+- Update `rustls` to 0.23.46 to fix RUSTSEC-2026-0346, RUSTSEC-2026-0347, RUSTSEC-2026-0348 and RUSTSEC-2026-0349. Zebra peer and RPC connections do not use TLS, so only outbound HTTPS clients such as `sentry`, OpenTelemetry and Elasticsearch are affected.
+- Fixed a quadratic CPU cost in transaction verification: the coinbase maturity check rebuilt a transaction's transparent output list once per input, so one unsigned ~2 MB transaction with many inputs and outputs could pin a node's worker threads for tens of seconds before being rejected without a misbehaviour score. The check now computes the coinbase spend restriction once per transaction, in both the mempool and block commit paths. Regression from the `zcash_primitives` transaction newtype in Zebra 6.4.0; Zebra 6.3.x is not affected.
+- Fix an initial sync stall where a peer serving a forged checkpoint block body followed by an invalid block left the checkpoint verifier ahead of the state, so the honest block was rejected until restart ([GHSA-2w9f-9wx8-f5c8](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-2w9f-9wx8-f5c8)). Reported by @SphereDonout.
+- Update `rustls-webpki` to 0.103.16 and `webpki-roots` to 1.0.10 to distrust the compromised eMudhra intermediate CA keys. Zebra peer and RPC connections do not use TLS, so only outbound HTTPS clients such as the managed `zcashd` download (which is also SHA256-pinned), `sentry`, OpenTelemetry and Elasticsearch are affected.
+- Fix a panic that could abort `zebrad` when Zebra disconnected a peer while it was still waiting for that peer to accept a request ([GHSA-6v36-c42v-v98p](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-6v36-c42v-v98p)). Thanks to @SphereDonout for reporting the issue.
+- Ban peers that send transactions or blocks whose transparent scripts fail. Previously, a peer could keep transaction and block verification busy with invalid transparent transactions without being banned ([GHSA-jq45-ghw5-v37x](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jq45-ghw5-v37x)). Thanks to @x15-eth for reporting the issue.
+
+### Contributors
+
+Thank you to everyone who contributed to this release:
+@DrVelvetFog, @alchemydc, @andres-pcg, @arcayne, @arya2, @conradoplg, @gustavovalverde, @idky137, @jiehuo100net, @mpguerra, @natalieesk, @nuttycom, @oxarbitrage, @robustfengbin, @upbqdn, @vbar and @zmanian
+
+## [Zebra 7.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.0.0-rc.0) - 2026-10-01
+
+This release candidate supports the NU7 network upgrade on Testnet, which
+activates at height 4,465,026, expected around October 6th. Mainnet node
+operators are not required to upgrade. We encourage Testnet operators to run
+this release to test the network upgrade.
+
+This release bumps the major database format version from v28 to v29. Zebra
+moves the existing v28 state to v29 on first start without resyncing, but
+earlier Zebra releases cannot use the v29 database, so downgrading after the
+upgrade requires a full resync. We advise backing up the `state/v28` directory
+in `state.cache_dir` before upgrading.
+
+### Breaking Changes
+
+- `getblocktemplate` removes `transactions` and `prevblock` from its advertised `mutable` list, retaining only `time`. Its required coinbase depends on the selected transactions and parent; miners must request a new template instead of changing those independently ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- Changed database format to v29.0.0, which adds the NSM value-pool field. Older v28 state is moved into `state/v29`, without resyncing. Retain a v28 backup before upgrading for rollback ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- Invalid custom subsidy schedules, funding address periods, and insufficient funding-recipient addresses are now rejected during configuration loading. Previously accepted configurations with early spacing upgrades, such as NU6 at height 1 with the default slow-start interval, can exceed the monetary cap; set `slow_start_interval = 0` for accelerated test networks. Supply enough addresses or explicitly enable funding-address extension when changing upgrade heights. ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529))
+- Explicitly empty funding-stream lists disable defaults on configured Testnets and survive configuration round-trips, as they already did on Regtest. Testnet and Regtest reject combining an empty list with either legacy funding field; remove both legacy fields to disable streams, or omit the empty list to retain legacy payouts. Omitted settings retain network defaults, and legacy post-NU6 streams use post-NU6 defaults independently of the pre-NU6 field. ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527))
+- Incompatible configured Testnets reject public Testnet magic even when public seeds are omitted. Public seed matching now ignores hostname case, trailing dots, and ports. Configure distinct `network_magic` and non-public peers for incompatible consensus rules. ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527))
+- Custom Testnets isolate state, non-finalized backups, and peer caches by network name and wire magic. Existing unsuffixed custom-network caches are not reused: resynchronize after upgrading. Reserved names are case-insensitive; public-network and Regtest paths are unchanged. ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527))
+- Public and custom Testnet mining now requires synchronization. Unlike Mainnet, a synchronized Testnet can resume mining from a tip older than 125 minutes. Networks with Proof-of-Work disabled bypass synchronization and freshness checks. ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529))
+- Custom networks with nonzero genesis transparent outputs exclude those unspendable outputs from issued supply. Rebuild any existing state created with the old accounting; public-network genesis balances are unchanged ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- Activate NU7 on public Testnet at height 4,465,026. The adjusted third halving is at 4,497,948, and NSM reissuance begins at 7,305,222. Explicit public-Testnet activation schedules without NU7 and the old funding-stream end height 4,476,000 are rejected; remove those consensus overrides from `[network.testnet_parameters]` to inherit the updated public defaults. Custom networks must use distinct `network_magic` and non-public peers. No Mainnet activation height is set yet ([#11554](https://github.com/ZcashFoundation/zebra/pull/11554)).
+- Reject Testnet and Regtest funding-stream configurations whose nonempty height ranges overlap after NU7 defaults are applied. Use disjoint ranges; adjacent and empty ranges are accepted, including empty recipient lists with automatic address extension ([#11554](https://github.com/ZcashFoundation/zebra/pull/11554)).
+- Reject TEX funding-stream recipients on Testnet and Regtest before startup rather than failing when mining a coinbase. Configure P2SH or P2PKH recipients instead; deferred recipients do not require addresses ([#11554](https://github.com/ZcashFoundation/zebra/pull/11554)).
+
+### Added
+
+- From NU7 activation, [ZIP 235](https://zips.z.cash/zip-0235) moves 60% of each block's transaction fees, rounded down, into the Network Sustainability Mechanism (NSM) reserve. Coinbase transactions can only claim the remaining fees, and `getblocktemplate` builds its coinbase accordingly; mining software that builds its own coinbase must apply the same split. The withheld fees are not part of `chainSupply` in `getblockchaininfo` and `getblock` ([#11487](https://github.com/ZcashFoundation/zebra/pull/11487)).
+- [ZIP 237](https://zips.z.cash/zip-0237) halving-preserving NU7 issuance: from the configured NSM reissuance height, each block reissues a fraction of the parent NSM reserve, rounded up, in addition to its scheduled subsidy. Mainnet activation and reissuance heights remain unassigned ([#11454](https://github.com/ZcashFoundation/zebra/pull/11454), [#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- `initial_nsm_value_balance` and `nsm_reissuance_height` are available under `[network.testnet_parameters]` for Regtest and configured Testnets. The configured initial balance, in zatoshis, is seeded at NU7 activation. Omitting the reissuance height uses ZIP 237's scheduled-issuance crossover; set an explicit height for accelerated testing ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- `getblock` accepts verbosity 3, which adds a `prevout` object (`generated`, `height`, `value` and `scriptPubKey`) to each transparent input and a `fee` field to each non-coinbase transaction, matching Bitcoin Core ([#11472](https://github.com/ZcashFoundation/zebra/pull/11472)).
+
+### Changed
+
+- [ZIP 259](https://zips.z.cash/zip-0259) NU7 peer-version checks require 170180 on Testnet and Regtest and 170190 on Mainnet, so from NU7 activation on Testnet, Zebra disconnects peers that advertise an earlier version, including Zebra 6.x. Zebra now advertises 170180, up from 170160, until a Mainnet activation height is scheduled. ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527))
+- [ZIP 218](https://zips.z.cash/zip-0218) NU7 difficulty adjustment averages the last 102 blocks instead of 17. On Testnet, the minimum-difficulty rule uses eighteen 25-second target spacings from NU7 instead of six 75-second spacings, so it still requires a gap of more than 450 seconds, under the approved amendment in [zips#1382](https://github.com/zcash/zips/pull/1382). ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529))
+- `getnetworksolps` selects the 17- or 102-block averaging window for nonpositive block counts using the effective height in the same state snapshot, including requests above the current tip ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529)).
+- `getblocktemplate` reports the negative collected miner fees in `coinbasetxn.fee`, excluding the NSM contribution from NU7 onward. Non-coinbase transaction fees remain gross ([#11487](https://github.com/ZcashFoundation/zebra/pull/11487), [#11554](https://github.com/ZcashFoundation/zebra/pull/11554)).
+- Configured networks calculate first-halving heights with the slow-start shift applied once, including halvings before Blossom ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529)).
+- Configured networks must include fixed lockbox disbursements even when the block subsidy is zero ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- `getnetworksolps` returns an RPC error instead of panicking when the estimated solution rate exceeds its supported integer range ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529)).
+- Chain-tip height estimates correctly cross block-spacing upgrades when estimating earlier or later timestamps, including fractional times before the known tip ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529)).
+- Block templates honor network-specific median-time rules and the local two-hour future limit, including cached and on-demand work after clock rollback. Cached Testnet difficulty respects the candidate-height rules, and empty timestamp ranges return an error. ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529))
+- Custom-network configurations reject out-of-order explicit upgrade heights even when equal heights previously hid the mismatch. Configure upgrades in nondecreasing height order ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527)).
+- Regtest configurations preserve coincident upgrade activation heights when serialized and loaded again, rather than moving early upgrades to default heights ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527)).
+- `getblocktemplate.transactions[].depends` lists the 1-based positions of each transaction's parents in the returned template, instead of always being empty ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- NU7 uses ZIP 218's 25-second target block spacing and triples the remaining halving intervals, dividing scheduled block rewards by three to preserve issuance per unit of time. ZIP 207 likewise triples the remaining partial funding-address period, then uses 105,000-block periods on the public schedule. Canonical ZIP 214 revision-2 streams active at NU7 end at the adjusted third halving; expired streams remain expired and explicit custom ranges are preserved ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529)).
+- NU7 enforces ZIP 218 limits of 330 actions per Orchard or Ironwood pool, 300 Sapling inputs plus outputs, and zero Sprout JoinSplits per block. Orchard actions + Ironwood actions + Sapling inputs and outputs + twice the JoinSplit count share a global budget of 330 ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529)).
+- Regtest skips public DNS seeders before resolving initial peers, while retaining explicitly configured local peers. ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527))
+- Coinbase transactions that finish building after the chain tip moves no longer evict the cached coinbases for the new tip, so miners with a shielded coinbase address avoid repeating coinbase proofs ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- `getblocksubsidy` rejects heights above the consensus limit before reading state or computing subsidy. ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530))
+- [ZIP 2008](https://zips.z.cash/zip-2008) rotates the Mainnet FPF recipient from `t3cFfPt1Bcvgez9ZbMBFWeZsskxTkPzGCow` to the P2PKH address `t1MkHnkxVjNpNbCrSs3AJ8J7ZSp6NTYiUcG` at the first address period after the period containing the last pre-NU7 block. Funding-output validation accepts the assigned P2PKH recipient. Mainnet NU7 activation remains unassigned. ([#11527](https://github.com/ZcashFoundation/zebra/pull/11527))
+- From NU7, mempool admission rejects transactions that individually exceed a ZIP 218 shielded block budget before state lookup or proof verification, without penalizing the sending peer ([#11529](https://github.com/ZcashFoundation/zebra/pull/11529)).
+- NU7 seeds the public Mainnet and Testnet reserves with their historical pre-NU6 shortfalls: 36,858,445,520 and 55,768,414,957 zatoshis. Renaming Testnet or changing its checkpoints preserves the omitted seed with public Testnet magic. Explicitly matching that seed leaves network identity and state paths unchanged. Regtest and private networks with distinct magic default to zero; an isolated chain copied from public Testnet must configure its historical seed explicitly ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- Return an invalid-parameter error for malformed Orchard receivers in `z_listunifiedreceivers` rather than returning an unusable address ([#11530](https://github.com/ZcashFoundation/zebra/pull/11530)).
+- `getstandardfee` on Mainnet reports 5000 zatoshis per logical action until the next block is at height 3,590,000, and 1000 from then on, following the deployment schedule in [zcash/zips#1352](https://github.com/zcash/zips/pull/1352), so wallets switch to the lower fee together after nodes that drop it reach end of support. Test networks report 1000 at every height, as Zebra 6.4 did on every network. The mempool still accepts 1000 zatoshis per logical action ([#11557](https://github.com/ZcashFoundation/zebra/pull/11557)).
+
+### Fixed
+
+- Mempool peers are no longer penalized for relaying transactions with the previous or next network upgrade's consensus branch ID within about 50 minutes of any activation height, including NU7 on Testnet. Zebra 6.x applied this grace only around NU6.3 ([#11100](https://github.com/ZcashFoundation/zebra/issues/11100), [#11563](https://github.com/ZcashFoundation/zebra/pull/11563)).
+
+### Contributors
+
+Thank you to everyone who contributed to this release:
+@conradoplg, @judah-caruso, @oxarbitrage, @robustfengbin, @upbqdn and @yagop
+
+## [Zebra 6.4.2](https://github.com/ZcashFoundation/zebra/releases/tag/v6.4.2) - 2026-09-25
+
+### Security
+
+- Fix a remotely triggerable denial of service when processing malformed V6 transactions ([GHSA-h5rr-8pqv-grp9](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-h5rr-8pqv-grp9)). Originally reported by Google OSS-Fuzz; independently re-discovered by @v12security and @SphereDonout.
+
+### Contributors
+
+Thank you to everyone who contributed to this release:
+@jvff
+
+## [Zebra 6.4.1](https://github.com/ZcashFoundation/zebra/releases/tag/v6.4.1) - 2026-09-23
+
+### Fixed
+
+- The syncer no longer stalls permanently after a sync restart near the chain tip. Zebra 6.4.0 started treating blocks queued for their parent as already downloaded, so once a restart cancelled the parent's download, every later attempt to obtain new tips failed with "queued download of hash behind our chain tip" until Zebra was restarted.
+
+## [Zebra 6.4.0](https://github.com/ZcashFoundation/zebra/releases/tag/v6.4.0) - 2026-09-23
+
+### Added
+
+- Add metrics `zcash.pool.value.zatoshis` (labeled by pool name) and `zcash.pool.notes.created` (labeled by pool name) reporting value pool balances in zatoshis and note commitment counts at the non-finalized chain tip ([#11391](https://github.com/ZcashFoundation/zebra/pull/11391))
+- Zebra can now serve Zcash light clients directly: a new experimental gRPC server implements the lightwalletd `CompactTxStreamer` interface, enabled by setting `rpc.lightwalletd_listen_addr` in the config ([#10953](https://github.com/ZcashFoundation/zebra/pull/10953)).
+
+### Changed
+
+- `rpc.max_response_body_size` is now limited to 4,294,967,295 bytes. Configurations with larger values must reduce the limit; they are rejected during configuration loading instead of causing an RPC server startup panic ([#11259](https://github.com/ZcashFoundation/zebra/pull/11259)).
+- Updated the `nix` dependency to 0.31 ([#11267](https://github.com/ZcashFoundation/zebra/pull/11267)).
+- Block template construction now caps the ZIP-317 fee weight ratio at 10 instead of 4, widening the priority lane for transactions that pay more than their conventional fee ([#11290](https://github.com/ZcashFoundation/zebra/pull/11290)).
+- Zebra no longer includes the unmaintained `ordered-map` crate or its legacy `quickcheck` 0.9 and `rand` 0.7 dependency subtree ([#10516](https://github.com/ZcashFoundation/zebra/issues/10516)).
+- Peer connection limiting is now applied per IPv6 `/64` subnet instead of per individual IPv6 address, so one machine can no longer bypass `network.max_connections_per_ip` by connecting from many addresses in the same `/64` allocation. IPv4 connections are unchanged, and are still limited per address ([#11255](https://github.com/ZcashFoundation/zebra/issues/11255)).
+- The `getblocktemplate` RPC uses a precomputed block template for the current chain tip when one is available, rather than assembling one while the miner waits. Zebra precomputes templates when a miner address is configured and either the RPC server or the internal miner is enabled, refreshing them on chain tip changes and every few seconds, so a template can be a few seconds behind the mempool, but each template is checked against the committed tip. Cached work is also refreshed when Testnet difficulty becomes easier. Tip changes do not accumulate unfinished coinbase proofs ([#11370](https://github.com/ZcashFoundation/zebra/issues/11370)).
+- Peer bans now expire after 24 hours instead of lasting until Zebra restarts, so a peer banned by mistake — or one sharing an IPv6 `/64` with a misbehaving peer — is not shut out permanently ([#11255](https://github.com/ZcashFoundation/zebra/issues/11255)).
+- When two competing chains have equal cumulative work, Zebra now prefers the chain whose tip block it received first, as specified by the Zcash protocol, instead of the chain with the greater tip block hash ([#11341](https://github.com/ZcashFoundation/zebra/pull/11341)).
+- The mempool now accepts transactions that pay at least 1000 zatoshis per ZIP-317 logical action instead of 5000 (2000 instead of 10000 for a minimal transaction), block template weights follow the new conventional fee, and `getstandardfee` reports 1000, per [zcash/zips#1352](https://github.com/zcash/zips/pull/1352) ([#11290](https://github.com/ZcashFoundation/zebra/pull/11290)).
+- The end-of-support halt time is now 12 weeks instead of 15 weeks, moving this release's halt to early November 2026 ([#11491](https://github.com/ZcashFoundation/zebra/pull/11491)).
+- Zebra caches Orchard, Ironwood, and Sapling bundle verification results, so a proof or signature verified when its transaction entered the mempool is not verified again when the block that mines it arrives. The cache is reported by the new `zebra.consensus.cache.*` metrics ([#11380](https://github.com/ZcashFoundation/zebra/pull/11380)).
+
+### Fixed
+
+- Zebra no longer runs a shielded coinbase proof for each outstanding `getblocktemplate` long poll when the configured miner address has a shielded component ([#10747](https://github.com/ZcashFoundation/zebra/issues/10747)).
+- The syncer no longer restarts when a block's transparent input lookup times out near the tip, or when the short post-checkpoint verify timeout fires. Both are transient UTXO races, and restarting cancelled the in-flight parent commit, causing a sync restart loop ([#11168](https://github.com/ZcashFoundation/zebra/issues/11168), [#11132](https://github.com/ZcashFoundation/zebra/issues/11132)).
+- The `zcashd_source = "embedded"` sidecar is now pinned to `zebra-compat-v1.2.0`, which raises the zcashd reorg limit from 99 to 1000 blocks to match Zebra's `MAX_BLOCK_REORG_HEIGHT`. The previous `zebra-compat-v1.1.0` sidecar shut itself down on any reorg deeper than 99 blocks while Zebra kept following the chain. Wallets holding shielded notes should expect the witness cache and `wallet.dat` to grow roughly 10x, reached gradually over about 900 blocks ([#11403](https://github.com/ZcashFoundation/zebra/issues/11403)).
+- The `docker-split-containers` mode of `scripts/install-zebra.sh` now prints a zcashd container command that can run. It defaulted to a zcashd Docker image that was never published; it now runs the hash-pinned sidecar `zcashd` from the Zebra image, downloading and verifying the binary on the host and bind-mounting it in. Pass `--zcashd-docker-image IMAGE` to use your own image instead ([#11413](https://github.com/ZcashFoundation/zebra/pull/11413)).
+- Build `librocksdb-sys` with bindgen's `runtime` feature, so libclang loads correctly when more than one bindgen version is resolved ([#11444](https://github.com/ZcashFoundation/zebra/pull/11444)).
+- `z_gettreestate` no longer returns null commitments for a block it found when a concurrent reorg moves that block onto a side chain ([#10820](https://github.com/ZcashFoundation/zebra/pull/10820)).
+- The mempool now frees a peer's download slot when a transaction from that peer times out during verification. Before, each timeout permanently used up one of the peer's slots, until the mempool rejected every further transaction from that peer as a full queue ([#11229](https://github.com/ZcashFoundation/zebra/pull/11229)).
+- The mempool no longer fails when nothing is subscribed to its change feed. Having no subscribers is normal, since the consumers of that feed are optional ([#11209](https://github.com/ZcashFoundation/zebra/pull/11209)).
+
+### Security
+
+- Score misbehavior for peers that advertise a block containing duplicate transactions, matching the treatment of the other definitive block-validity violations ([#11157](https://github.com/ZcashFoundation/zebra/pull/11157)).
+- Penalize coinbase scriptSig rewrite in inbound path ([GHSA-4f6v-mj46-gxg3](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-4f6v-mj46-gxg3)). Thanks to @craftsoldier for reporting the issue.
+
+- Misbehaving peers can no longer avoid being banned by reconnecting from a different address in the same IPv6 `/64` allocation: bans now apply to the whole peer group ([#11255](https://github.com/ZcashFoundation/zebra/issues/11255)).
+- The syncer no longer restarts its sync round when a peer serves a block body whose authorizing data does not match the header commitment. The failure was an ordinary `Invalid` verification error, so it cancelled the round and idled the syncer for `SYNC_RESTART_DELAY`, and the block hash was dropped instead of being re-requested. The hash is canonical and only the served body was forged, so the syncer now continues the round and re-requests the body from another peer, bounded by `MAX_BLOCK_REOBTAIN_RETRIES`. Blocks the state rejects because they were queued behind a forged body are re-requested the same way, without scoring the peers that served them ([GHSA-3c94-hf7p-g5mf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-3c94-hf7p-g5mf)). Thanks to @ouicate for reporting the issue.
+
+### Contributors
+
+Thank you to everyone who contributed to this release:
+@Bortlesboat, @CodeMongerrr, @LarryRuane, @alchemydc, @andres-pcg, @aphelionz, @arya2, @conradoplg, @craftsoldier, @evan-forbes, @gustavovalverde, @jiehuo100net, @john-lawniczak, @mpguerra, @natalieesk, @oxarbitrage, @questfever, @robustfengbin, @str4d, @syszery and @upbqdn
+
+## [Zebra 6.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v6.3.0) - 2026-08-10
+
+### Added
+
+- Added `seeder.zec.rocks` and `seeder.testnet.zec.rocks` as default DNS seeders
+  ([#11096](https://github.com/ZcashFoundation/zebra/pull/11096)).
+- Prometheus metrics now separate peer connection attempts and terminal outcomes by network,
+  direction, address family, lifecycle stage, and bounded outcome. Version-message metrics also
+  report the bounded self-reported implementation class without using peer IPs or raw user agents
+  as labels ([#11135](https://github.com/ZcashFoundation/zebra/pull/11135)).
+- New `getdeprecationinfo` RPC returning the block height and estimated time at which this
+  release will halt for end of support, in zcashd's `end_of_service` format. The `end_of_service`
+  object is only present on Mainnet, where end of support is enforced
+  ([#11097](https://github.com/ZcashFoundation/zebra/pull/11097)).
+
+### Changed
+
+- Chain synchronization now downloads a peer's only unknown block hash from a short
+  `FindBlocks` response, allowing nodes near the chain tip to continue advancing
+  ([#11165](https://github.com/ZcashFoundation/zebra/pull/11165)).
+- Peer-set, crawler-handshake, and address-book gauges now include a `network` label, so Mainnet
+  and Testnet values no longer overwrite each other in processes that run both networks
+  ([#11135](https://github.com/ZcashFoundation/zebra/pull/11135)).
+
+### Fixed
+
+- `getblocksubsidy` now returns NU6-era funding stream metadata (recipient names and
+  specification URLs) for NU6.1 and later upgrades. Amounts and addresses were never
+  affected ([#11172](https://github.com/ZcashFoundation/zebra/pull/11172)).
+- Reject blocks whose total chain value pool balance would exceed `MAX_MONEY`,
+  enforcing the cap on the total monetary base
+  ([#10817](https://github.com/ZcashFoundation/zebra/pull/10817)).
+- Banning a misbehaving peer now removes every address book entry for that IP, and a banned IP is
+  never selected as a reconnection candidate. Previously an entry on a different port could survive
+  the ban and occupy the first candidate slot until the node restarted
+  ([#11173](https://github.com/ZcashFoundation/zebra/pull/11173)).
+
+### Security
+
+- Inbound connections are canonicalized when they are accepted, so an IPv4 peer that connects to a
+  dual-stack listener as an IPv4-mapped IPv6 address (`::ffff:A.B.C.D`) is keyed on its canonical
+  IPv4 address. Previously the mapped address became the peer set key, so a ban issued for that
+  peer's IPv4 address did not disconnect it while it stayed connected, and the same peer counted
+  twice towards the per-IP inbound connection limit
+  ([#11129](https://github.com/ZcashFoundation/zebra/pull/11129)).
+- Prevent a peer from delaying tip discovery by answering a block download with a canonical header
+  and a rewritten coinbase height. Zebra now re-requests the hash immediately instead of waiting for
+  a later sync round to rediscover it, and scores the peer when a parent block Zebra already holds
+  proves the claimed height wrong
+  ([GHSA-g95h-hw6g-pvgv](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g95h-hw6g-pvgv)).
+  Thanks to @zakura-security for reporting the issue.
+- Blocks above the sync lookahead height limit no longer score the peer that served
+  them, since that request is routed to an unrelated honest peer — scoring it let a
+  malicious `FindBlocks` responder get honest peers banned during initial block
+  download
+  ([GHSA-qhr3-cvch-5fh2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-qhr3-cvch-5fh2)).
+- Peers that gossip consensus-invalid blocks are scored for misbehavior again. The inbound
+  download cleanup only recognized `VerifyBlockError`, but the gossiped block verifier is a
+  `BlockVerifierRouter`, which returns `RouterError`, so no score was ever applied and such
+  peers were never banned
+  ([GHSA-8hh2-hrf2-cqf4](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-8hh2-hrf2-cqf4)).
+
+## [Zebra 6.2.3](https://github.com/ZcashFoundation/zebra/releases/tag/v6.2.3) - 2026-07-27
+
+This is an optional release with network hardenings for operators that experience issues with their nodes peer set connectivity or otherwise want to be proactive about avoiding such issues.
+
+This release helps keep Zebra's peer set healthy. While syncing, outbound connection slots are
+no longer occupied by peers that can't serve blocks, dropped outbound connections are proactively
+replaced, and `getaddr` responses share more of the address book so peers can find more of the
+network. Zebra also no longer disconnects peers during expected long gaps between blocks, or
+penalizes them for briefly disagreeing about the NU6.3 activation.
+
+### Changed
+
+- Mempool transaction relay no longer penalizes peers for adjacent NU6.2 and
+  NU6.3 branch ID mismatches during the 40 heights on either side of NU6.3
+  activation, avoiding bans caused by temporary chain-tip divergence
+  ([#11113](https://github.com/ZcashFoundation/zebra/pull/11113)).
+- Chain synchronization now retains the final block hash returned by peers in `FindBlocks`
+  responses, rather than discarding it to work around obsolete `zcashd` behavior
+  ([#11093](https://github.com/ZcashFoundation/zebra/pull/11093)).
+- The peer crawler now queues a connection attempt on each crawl interval for every spare
+  outbound connection slot that has a ready address book candidate, so dropped outbound
+  connections are proactively replaced until the outbound connection limit is reached.
+  Previously, new connections were only attempted when the peer set ran out of ready peers,
+  when a crawl found new addresses, or when the node had no outbound connections at all
+  ([#11102](https://github.com/ZcashFoundation/zebra/issues/11102)).
+- Zebra now sends up to half of its address book in response to a `getaddr` request, up from
+  a quarter, so peers can find more of the network from each response
+  ([#11103](https://github.com/ZcashFoundation/zebra/issues/11103)).
+- The peer stall detector no longer disconnects peers for empty `FindBlocks` or `FindHeaders`
+  responses while the node is within 1,000 estimated blocks of the network tip, avoiding false
+  stall detection during long gaps between blocks
+  ([#11122](https://github.com/ZcashFoundation/zebra/pull/11122)).
+- Upgraded the librustzcash crate cohort (`orchard` 0.15.3, `zcash_keys` 0.16.0,
+  `zcash_primitives` 0.30.0, `zcash_proofs` 0.30.0, `zcash_transparent` 0.10.0) to the
+  released NU6.3 versions. No behavior change
+  ([#11111](https://github.com/ZcashFoundation/zebra/pull/11111)).
+
+### Fixed
+
+- Outbound peer slots no longer fill up with peers that advertise no services, which could stall
+  a fresh sync at genesis when most reachable listeners are non-serving. While syncing, Zebra
+  now requires the `NODE_NETWORK` service from outbound peers; at or near the network tip it
+  accepts non-serving peers (like pruned nodes) again
+  ([#11071](https://github.com/ZcashFoundation/zebra/pull/11071)).
+- The embedded zcashd-compat release manifest and the installer script now pin sidecar
+  `zebra-compat-v1.1.0`, which follows Mainnet past the NU6.3 (Ironwood) activation at block
+  3,428,143. The previous `zebra-compat-v1.0.0` sidecar predates the activation height and stops
+  following the chain at that block. Supervised deployments using `zcashd_source = "embedded"`
+  must upgrade (or set `zcashd_path` to a current sidecar binary) before activation
+  ([#11112](https://github.com/ZcashFoundation/zebra/pull/11112)).
+
+## [Zebra 6.2.2](https://github.com/ZcashFoundation/zebra/releases/tag/v6.2.2) - 2026-07-24
+
+### Changed
+
+- The first peer disk-cache write is retried every 20 seconds until it succeeds, instead of waiting the full 5-minute update interval, so a cold-started node caches its peers soon after finding them ([#11073](https://github.com/ZcashFoundation/zebra/pull/11073)).
+
+### Fixed
+
+- `getblock`, `getblockheader`, and `gettxout` RPC methods now bind their follow-up state queries to
+  the block hash resolved by the first read, avoiding internally inconsistent responses when a reorg
+  or tip advance occurs mid-call ([#10550](https://github.com/ZcashFoundation/zebra/issues/10550)).
+
+### Security
+
+- The startup config dump no longer prints the Elasticsearch password in logs or journald when the `elasticsearch` feature is enabled ([#11051](https://github.com/ZcashFoundation/zebra/pull/11051)).
+- `zebrad-log-filter` no longer executes log text as a shell command, so a log line containing a single quote cannot run commands as the user running the filter ([#11050](https://github.com/ZcashFoundation/zebra/pull/11050)).
+
+## [Zebra 6.2.1](https://github.com/ZcashFoundation/zebra/releases/tag/v6.2.1) - 2026-07-22
+
+### Changed
+
+- On Testnet, the `getblocktemplate` RPC no longer switches to a
+  minimum-difficulty block template early. Zebra previously treated a template
+  as minimum-difficulty as soon as its `cur_time` came within a fixed 150
+  seconds (`2 * PoWTargetSpacing` after Blossom) of the consensus
+  minimum-difficulty threshold, clamping `cur_time` up to just past the
+  threshold. On Testnet this future-dated the block's timestamp and produced
+  spurious minimum-difficulty blocks that depress difficulty far below its
+  equilibrium. Templates now switch to minimum difficulty only once `cur_time`
+  reaches the consensus threshold itself. This is a Testnet-only,
+  template-construction (non-consensus) change: it does not alter block
+  validity, and it does not change the difficulty-averaging rule that amplifies
+  each minimum-difficulty block into a large difficulty drop (tracked in
+  [zcash/zips#1321](https://github.com/zcash/zips/issues/1321))
+  ([#10873](https://github.com/ZcashFoundation/zebra/pull/10873))
+
+### Security
+
+- Allow chain synchronization to immediately retry an honest block body after rejecting a body
+  with the same header hash, without waiting for a child block to trigger cleanup
+  ([GHSA-x93j-mj2f-q338](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-x93j-mj2f-q338)).
+- Mitigate a peer-driven CPU-exhaustion vector on nodes with NU6.3 (Ironwood) active: reject
+  underpaying and structurally invalid shielded mempool transactions before their expensive proof
+  verification, and disconnect peers that send transactions with invalid shielded proofs.
+
+## [Zebra 6.2.0](https://github.com/ZcashFoundation/zebra/releases/tag/v6.2.0) - 2026-07-17
+
+### Added
+
+- New regtest-only `generatetoaddress` RPC that mines blocks paying the coinbase
+  to a caller-specified address, instead of the configured `mining.miner_address`.
+  This lets a test harness fund several wallets from one node; it is used by the
+  zcashd wallet-conformance harness
+  ([#10952](https://github.com/ZcashFoundation/zebra/pull/10952))
+- New _EXPERIMENTAL_ zcashd-compat mode (`zebrad start --zcashd-compat` or
+  `[zcashd_compat]` config section) for operators migrating from `zcashd` while
+  keeping its wallet and RPC surface: Zebra faces the Zcash network and always
+  includes the configured sidecar peers in block gossip (reserving them an
+  inbound connection slot), while a hard-locked `zcashd` wallet build runs as a
+  P2P sidecar with a single outbound connection to the local Zebra node. Zebra
+  can optionally download (SHA256-pinned), spawn, and supervise the sidecar
+  (`manage_zcashd = true`). Includes an interactive installer
+  (`scripts/install-zebra.sh`) with binary, Docker, and build-from-source modes,
+  a `runtime-zcashd-compat` Docker image stage, make targets, a sync-check
+  script, and a Zebra Book chapter (`user/zcashd-compat.md`)
+  ([#10952](https://github.com/ZcashFoundation/zebra/pull/10952)). Credits to
+  [zakura](https://github.com/zakura-core/zakura) authors for the major part of
+  this implementation.
+
+### Fixed
+
+- The installer's `docker-supervised` mode now configures the embedded sidecar
+  source, so its generated command works with the published Zebra image
+  ([#11008](https://github.com/ZcashFoundation/zebra/pull/11008)).
+
+## [Zebra 6.1.0](https://github.com/ZcashFoundation/zebra/releases/tag/v6.1.0) - 2026-07-17
+
+### Added
+
+- Added the `getstandardfee` RPC, a parameterless method returning the
+  recommended standard fee per logical action (the ZIP-317 marginal fee, 5000
+  zatoshis) with a `version` field for future dynamic fee estimation
+  ([#10717](https://github.com/ZcashFoundation/zebra/pull/10717)).
+
+### Security
+
+- Reserve space for the block header and transaction count when selecting block template
+  transactions, so blocks mined from Zebra's templates can no longer exceed the consensus size
+  limit ([GHSA-95m2-vx53-v2jw](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-95m2-vx53-v2jw)).
+- Avoid quadratic validation work when checking the remaining transparent value of blocks with
+  many transactions ([GHSA-4g24-549m-hp75](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-4g24-549m-hp75)).
+- Prevent a peer from stalling chain synchronization by delivering a rejected
+  block body that shares its header hash with a later valid block
+  ([GHSA-8gxx-hc65-vv82](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-8gxx-hc65-vv82)).
+- Score misbehavior for peers that directly push consensus-invalid transactions, matching the
+  treatment of peers that advertise them
+  ([GHSA-g7c4-2w6c-cr3r](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-g7c4-2w6c-cr3r)).
+
+## [Zebra 6.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v6.0.0) - 2026-07-10
+
+### Added
+
+- NU6.3 (Ironwood) now activates on Mainnet at block height 3,428,143, matching
+  `zcash_protocol`. Node operators must upgrade to this release before activation
+  ([#10938](https://github.com/ZcashFoundation/zebra/pull/10938)).
+
+### Changed
+
+- Updated the `zcash_*` and `orchard` crates to their released NU6.3 versions
+  ([#10938](https://github.com/ZcashFoundation/zebra/pull/10938)).
+- Updated `rocksdb` to 0.24. The bundled `librocksdb-sys` now always runs
+  `bindgen` to generate its FFI bindings, so **`libclang` is required at build
+  time** (in addition to `protoc` and a C++ compiler) even when linking a system
+  RocksDB via `ROCKSDB_LIB_DIR`. Install `libclang-dev` (Debian/Ubuntu),
+  `clang` (Arch), or the equivalent for your platform
+  ([#10922](https://github.com/ZcashFoundation/zebra/pull/10922)).
+- Bumped the workspace (libraries) MSRV from 1.85.1 to 1.88. The `zebrad` binary
+  MSRV is unchanged at 1.91. `home` is no longer pinned to 0.5.11, since 0.5.12
+  builds on the new MSRV
+  ([#10927](https://github.com/ZcashFoundation/zebra/pull/10927)).
+
+### Fixed
+
+- Keep the mempool active through transient sync-status noise. Once started, the
+  mempool is no longer cleared and its queued transaction verification is no longer
+  cancelled when a temporary signal (which lower-work forks or stale peers can
+  trigger) reports Zebra is far from the tip; initial activation still waits until
+  Zebra is near the chain tip
+  ([#10929](https://github.com/ZcashFoundation/zebra/pull/10929)).
+- Don't disconnect from peers that return empty `FindBlocks` or `FindHeaders`
+  responses when the local node is at or near the chain tip
+  ([#10732](https://github.com/ZcashFoundation/zebra/pull/10732))
+- Fix syncer restarts due to incorrect error downcasting
+  ([#10916](https://github.com/ZcashFoundation/zebra/pull/10916)).
+- Fix a read-state syncer startup hang: a co-located consumer whose finalized state
+  had caught up past the node's non-finalized root would re-subscribe endlessly
+  instead of syncing, advancing only one block per newly mined block
+  ([#10841](https://github.com/ZcashFoundation/zebra/pull/10841))
+- Mempool transactions with non-standard transparent inputs are now rejected
+  _before_ script verification, to avoid the more expensive script verification
+  and reduce DoS surface
+  ([GHSA-84j3-rw4c-gqmj](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-84j3-rw4c-gqmj)).
+  Thanks to @ouicate for reporting the issue.
+- Related to the previous item, script verification now runs on the shared Rayon
+  thread pool to avoid blocking the runtime.
+
+## [Zebra 6.0.0-rc.0](https://github.com/ZcashFoundation/zebra/releases/tag/v6.0.0-rc.0) - 2026-07-02
+
+### Added
+
+- Support for the NU6.3 "Ironwood" shielded pool and v6 transaction format,
+  activating on Testnet at height 4,134,000. The consensus parameters (v6 version
+  group ID, consensus branch ID, and Testnet activation height) match
+  `zcash_protocol`. No Mainnet activation height is set yet.
+- The `z_gettreestate`, `z_getsubtreesbyindex`, and verbose `getblock` RPCs expose the
+  Ironwood note commitment tree and its subtree roots from NU6.3 activation
+  ([#10888](https://github.com/ZcashFoundation/zebra/pull/10888)).
+- Zebra now tags the coinbase input of every block it mines with a `🦓`. The
+  `mining.extra_coinbase_data` option is now limited to 86 bytes (was 94); Zebra
+  refuses to start if it is exceeded.
+- Pre-built `zebrad` binaries are attached to each GitHub release for Linux on
+  `x86_64` and `aarch64`, so operators can run a node without Docker or a source
+  build, also installable with `cargo binstall zebrad`. Each `.tar.gz` carries a
+  SHA-256 checksum, a Sigstore build-provenance attestation, and a Cosign signature
+  over the checksum manifest ([#10799](https://github.com/ZcashFoundation/zebra/pull/10799))
+- Added a Regtest configuration option, `should_allow_unshielded_coinbase_spends`,
+  to forbid spending coinbase outputs into transparent outputs (the inverse of
+  zcashd's `-regtestshieldcoinbase`). It defaults to allowing such spends, preserving
+  existing Regtest behavior ([#10698](https://github.com/ZcashFoundation/zebra/pull/10698))
+- When the indexer RPC is enabled, a co-located read-state consumer can follow the
+  node more efficiently: the non-finalized block subscription resumes from the
+  consumer's known chain tips instead of re-streaming the whole non-finalized state,
+  and a new `GetBlock` indexer method lets the consumer fetch blocks it is missing
+  while its finalized state catches up.
+- New `zebra-state` read request `ReadRequest::FindForkPoint` (with response
+  `ReadResponse::ForkPoint`) that returns the most recent block in a caller-supplied
+  locator that is on the best chain — the fork point — for clients tracking chain
+  reorganizations through a read-only state service.
+- Added a `[notify] block_notify_command` option that runs a command on each best-chain-tip
+  change, with `%s` replaced by the new block hash — Zebra's equivalent of `zcashd`'s
+  `-blocknotify`.
+
+### Changed
+
+- The state database format is bumped to 28.0.0 for the NU6.3 "Ironwood" shielded
+  pool. This is a major-version bump that is restorable in place from the previous
+  major format version (no resync): an in-place migration backfills the genesis
+  Ironwood note commitment tree and anchor, four new (initially empty) `ironwood_*`
+  column families are created, and the chain value pool record is widened to include
+  the Ironwood pool. The `getblockchaininfo` and `getblock` `valuePools` now include
+  the (zero, until NU6.3 activates) `ironwood` pool.
+- Opening a Zebra state read-only (for example, as a secondary instance over a
+  running node's database) now fails with a clear error instead of panicking when
+  the cache directory is missing or unreadable, when no database exists at the
+  configured path, or when an ephemeral database is also configured (a read-only
+  secondary must not delete the primary's files). The read-write open path is
+  unchanged.
+- Upgraded the librustzcash crate cohort to the NU6.3 pre-release wave (`orchard`
+  0.15.0-pre.1, `zcash_address` 0.13.0-pre.0, `zcash_history` 0.5.0-pre.0, `zcash_keys`
+  0.15.0-pre.0, `zcash_primitives` 0.29.0-pre.0, `zcash_proofs` 0.29.0-pre.0,
+  `zcash_protocol` 0.10.0-pre.0, `zcash_transparent` 0.9.0-pre.0) for v6 transaction
+  and Ironwood support ([#10762](https://github.com/ZcashFoundation/zebra/pull/10762)).
+- Bumped `anyhow` to 1.0.103, clearing RUSTSEC-2026-0190
+  ([#10849](https://github.com/ZcashFoundation/zebra/pull/10849)).
+
+### Fixed
+
+- `getblocktemplate` now caches the built coinbase transaction per block, so repeated short-poll
+  requests within the same block no longer rebuild it. This prevents CPU saturation and multi-second
+  template latency when mining to a shielded (Sapling or Orchard) address
+  ([#10847](https://github.com/ZcashFoundation/zebra/pull/10847))
+- Released `zebrad` binaries report their source commit in `zebrad version`
+  ([#10798](https://github.com/ZcashFoundation/zebra/pull/10798))
+- Handle `invalidateblock` and `reconsiderblock` edge cases (chain-root and
+  same-height sibling-tip invalidation, repeated reconsideration) without panicking
+  ([#10586](https://github.com/ZcashFoundation/zebra/issues/10586))
+- A timeout waiting for a transparent input UTXO during transaction verification is
+  now treated as a missing input instead of an internal error, preventing a sync
+  stall near the chain tip ([#10810](https://github.com/ZcashFoundation/zebra/pull/10810))
+- The co-located read-state syncer (used by indexers like Zaino) no longer drops and
+  re-creates its non-finalized block subscription every second while its view of the
+  finalized state lags the node's
+  ([#10818](https://github.com/ZcashFoundation/zebra/pull/10818))
+
+### Security
+
+- Use constant-time comparison for RPC cookie authentication ([#10567](https://github.com/ZcashFoundation/zebra/pull/10567))
+- Zebra's release Docker images are now reproducible: an independent rebuild of a
+  published `zebrad` from the same commit produces the same binary. The Rust
+  toolchain and the Rust and Debian base images are pinned by exact version and
+  digest, and build paths and file timestamps are normalized, so two independent
+  builds of the same commit produce the same binary. Release images are also built
+  without the shared build cache, so a published image cannot inherit a layer from
+  a lower-trust build
+  ([#10798](https://github.com/ZcashFoundation/zebra/pull/10798))
+- Release Docker images are signed and carry build provenance and a signed SBOM.
+  Each production release gets a Cosign keyless signature, a signed SLSA provenance
+  attestation, and a signed SBOM, so anyone can confirm an image came from Zebra's CI
+  with `cosign verify` or `gh attestation verify`
+  ([#10798](https://github.com/ZcashFoundation/zebra/pull/10798))
+- Route directly pushed transactions (`tx` messages) through the same per-peer
+  mempool admission accounting as advertised transaction IDs, so a single inbound
+  peer cannot bypass the per-peer download cap by pushing full transactions
+  instead of advertising them
+  ([GHSA-m9xx-8rcj-vmgp](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-m9xx-8rcj-vmgp)).
+  This is the direct-push counterpart of the advertisement-path fix in
+  GHSA-4fc2-h7jh-287c. Thanks to @SuplabsYi for reporting the issue.
+- Fixed a panic in the `getblock` RPC at verbosity 2 for blocks not in the best
+  chain: their transactions' confirmations are negative and were cast to an
+  unsigned type
+  ([GHSA-x6v8-c2xp-928m](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-x6v8-c2xp-928m)).
+
+## [Zebra 5.2.0](https://github.com/ZcashFoundation/zebra/releases/tag/v5.2.0) - 2026-06-18
+
+This release increases Zebra's local rollback window as a defence-in-depth measure
+against sustained consensus splits.
+
+### Changed
+
+- Increased Zebra's local rollback window (`MAX_BLOCK_REORG_HEIGHT`) from 99 to
+  1000 blocks as a defence-in-depth measure against sustained consensus splits
+  ([#10650](https://github.com/ZcashFoundation/zebra/pull/10650))
+
+## [Zebra 5.1.1](https://github.com/ZcashFoundation/zebra/releases/tag/v5.1.1) - 2026-06-11
+
+This release reduces Zebra's end-of-support window ahead of the NU7 network upgrade
+expected at the end of July 2026, so that nodes running outdated versions stop before
+the upgrade activates.
+
+### Changed
+
+- Reduced the end-of-support period from 105 to 44 days, and updated the estimated
+  release height, ahead of the NU7 network upgrade
+  ([#10710](https://github.com/ZcashFoundation/zebra/pull/10710))
+
+## [Zebra 5.1.0](https://github.com/ZcashFoundation/zebra/releases/tag/v5.1.0) - 2026-06-10
+
+This release fixes a genesis-to-tip sync stall that could cause new nodes to hang
+during initial block download, bumps the minimum network protocol version to NU6.2,
+extends the `getpeerinfo` RPC, and includes several performance and correctness fixes.
+
+### Breaking Changes
+
+- The minimum network protocol version is now NU6.2 (170150). Peers running protocol
+  versions below NU6.2 will be disconnected. Update to Zebra 5.0.0 or later to remain
+  compatible ([#10692](https://github.com/ZcashFoundation/zebra/pull/10692)).
+
+### Added
+
+- Extended `getpeerinfo` RPC with `subver`, `version`, `services`, `lastrecv`,
+  `banscore`, and `connection_state` fields ([#10443](https://github.com/ZcashFoundation/zebra/pull/10443))
+
+### Fixed
+
+- Fixed genesis-to-tip sync stall that could cause new nodes to hang during initial
+  block download ([#10679](https://github.com/ZcashFoundation/zebra/pull/10679))
+- Fixed mempool index being unnecessarily rebuilt per transaction in `getrawmempool`
+  ([#10599](https://github.com/ZcashFoundation/zebra/pull/10599))
+- Fixed `dequeue_children` by-height index handling in the state service
+  ([#10604](https://github.com/ZcashFoundation/zebra/pull/10604))
+
+### Contributors
+
+Thank you to everyone who contributed to this release:
+@andres-pcg, @conradoplg, @gustavovalverde, @judah-caruso, @oxarbitrage, @syszery and @upbqdn
+
+## [Zebra 5.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v5.0.0) - 2026-06-02
+
+This release activates the NU6.2 network upgrade. NU6.2 re-enables Orchard
+actions (temporarily disabled by the 4.5.3 soft fork) using the fixed Orchard
+Action circuit, which fixes a **critical** bug in the Orchard pool. NU6.2
+activates at block height 3,364,600 on Mainnet and 4,052,000 on Testnet. We
+recommend node operators update before the activation height.
+
+If the activation height has passed and your node followed a fork, you will need
+to sync from scratch. If you have a backed-up state before the activation
+height, you can sync from that.
+
+### Added
+
+- Activate the NU6.2 network upgrade (consensus branch id `0x5437f330`) at height 3,364,600
+  on Mainnet and 4,052,000 on Testnet. NU6.2 re-enables Orchard actions with the fixed
+  Orchard Action circuit and routes Orchard proofs to a per-circuit verifying key
+  (`InsecurePreNu6_2` / `FixedPostNu6_2`).
+- Advertise network protocol version 170150 for NU6.2 on Mainnet, Testnet, and Regtest.
+
+### Changed
+
+- Set the default Testnet temporary Orchard-disabling soft-fork height to 4,048,500; the
+  disable window runs until NU6.2 re-enables Orchard actions at height 4,052,000.
+
+### Security
+
+- Add a consensus rule that rejects Orchard bundles whose proof has a non-canonical size,
+  effective from the NU6.2 network upgrade (GHSA-jfw5-j458-pfv6).
+
+## [Zebra 4.5.3](https://github.com/ZcashFoundation/zebra/releases/tag/v4.5.3) - 2026-06-01
+
+This hotfix release adds a soft fork that temporarily disables Orchard actions in
+transactions, to mitigate a security issue. We recommend node operators update to
+4.5.3 as soon as possible.
+
+### Security
+
+- Add a soft fork that temporarily rejects transactions containing Orchard actions.
+  It activates at a fixed height on Mainnet and at a configurable height on Testnet
+  (`temporary_orchard_disabling_soft_fork_height` in the network config), and the
+  mempool is revalidated at the activation height to drop any Orchard transactions
+  accepted beforehand
+  ([GHSA-jfw5-j458-pfv6](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jfw5-j458-pfv6)).
+
+## [Zebra 4.5.1](https://github.com/ZcashFoundation/zebra/releases/tag/v4.5.0) - 2026-05-29
+
+This hotfix release fixes a critical security issues that was not correctly
+addressed in 4.5.0. We recommend node operators update to 4.5.1 as soon as
+possible.
+
+### Security
+
+- The last P2SH input sigop count fix was incorrect. Properly fixed it to match zcashd
+  ([GHSA-2prc-cj5x-4443](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-2prc-cj5x-4443)).
+  Thanks to @sangsoo-osec for reporting the issue.
+
+## [Zebra 4.5.0](https://github.com/ZcashFoundation/zebra/releases/tag/v4.5.0) - 2026-05-28
+
+This release fixes several critical security issues. We recommend node operators update to
+4.5.0 as soon as possible.
+
+The release also adds support for mining to a shielded address.
+
+### Security
+
+- Remove rejected block hashes from `SentHashes` so honest re-deliveries are
+  not short-circuited as duplicates
+  ([GHSA-4m69-67m6-prqp](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-4m69-67m6-prqp)).
+  Thanks to @ipwning and @x15-eth for reporting the issue.
 - Cap the upfront `Vec::with_capacity` reservation in
   `zcash_deserialize_external_count` so a peer-supplied `CompactSize`
   cannot force a large allocation before any element bytes are read. The
   `Vec` grows naturally via `push()` as real data arrives. Complements
   the per-type `max_allocation()` caps from PR #10494
-  ([GHSA-xr93-pcq3-pxf8](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-xr93-pcq3-pxf8)).
-  CWE-770.
+  ([GHSA-xr93-pcq3-pxf8](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-xr93-pcq3-pxf8),
+  [#10563](https://github.com/ZcashFoundation/zebra/pull/10563)). CWE-770.
+- Cap `block::Hash::max_allocation` at `MAX_BLOCK_LOCATOR_LENGTH = 101`
+  (matching Bitcoin Core's `MAX_LOCATOR_SZ` in `net_processing.cpp`) and
+  `CountedHeader::max_allocation` at the existing
+  `MAX_HEADERS_PER_MESSAGE = 160` constant (already enforced on the
+  sending side and at the codec level for `read_headers`). The previous
+  values were derived from `MAX_PROTOCOL_MESSAGE_LEN` and returned 65,535
+  and ~1,409 respectively, allowing a post-handshake peer to force ~2 MiB
+  of upfront `Vec` preallocation per `getblocks`/`getheaders` message
+  before any payload bytes were read. Same fix shape as
+  GHSA-xr93-pcq3-pxf8 for `AddrV1`/`AddrV2` (PR #10494)
+  ([#10570](https://github.com/ZcashFoundation/zebra/pull/10570)). CWE-770.
+- Reject non-ASCII `longpollid` values in the `getblocktemplate` RPC
+  ([GHSA-qv2r-v3mx-f4pf](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-qv2r-v3mx-f4pf)).
+  Thanks to @sangsoo-osec for reporting the issue.
+- Return error for malformed Sapling receiver in `z_listunifiedreceivers` RPC
+  ([GHSA-c8w6-x74f-vmg3](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-c8w6-x74f-vmg3)).
+  Thanks to @robustfengbin for reporting the issue.
+- Prevent sync restart from poisoning the peer inventory registry, and score
+  peers that send consensus-invalid blocks
+  ([GHSA-gvjc-3w7c-92jx](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-gvjc-3w7c-92jx),
+  [GHSA-rj6c-83wx-jxf2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-rj6c-83wx-jxf2),
+  [GHSA-hwxr-r2v4-9f2p](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-hwxr-r2v4-9f2p)).
+  Thanks to @ipwning and @sangsoo-osec for reporting the issues.
+- Avoid panic in address-balance computation on same-address self-spend chains
+  by applying transparent debits before credits per transaction
+  ([GHSA-w834-cf6p-9m9w](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-w834-cf6p-9m9w)).
+  Thanks to @sangsoo-osec for reporting the issue.
+- Reject repeated shielded transactions cleanly before the defence-in-depth
+  `tx_loc_by_hash` assertion, avoiding a panic
+  ([GHSA-hhm7-qrv5-h4r6](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-hhm7-qrv5-h4r6)).
+  Thanks to @Haxatron for reporting the issue.
+- Cap pre-handshake message body length in `Codec` to 1 KB; the cap is raised
+  to `MAX_PROTOCOL_MESSAGE_LEN` after handshake completion
+  ([GHSA-h72h-ppcx-998p](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-h72h-ppcx-998p)).
+  Thanks to @ouicate for reporting the issue.
+- Fix sigop undercount in P2SH inputs by routing through the
+  `legacy_sigop_count_script` FFI to match `zcashd`'s
+  `CScript::GetSigOpCount(true)` exactly, preventing a consensus split on
+  attacker-chosen redeem scripts
+  ([GHSA-gf9r-m956-97qx](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-gf9r-m956-97qx)).
+  Thanks to @samsulselfut for reporting the issue.
+- Cap the inbound mempool download queue per advertising peer so a single
+  peer cannot monopolize verification capacity
+  ([GHSA-4fc2-h7jh-287c](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-4fc2-h7jh-287c)).
+  Thanks to @dingledropper for reporting the issue.
+- Canonicalize IPv4-mapped addresses on the misbehavior path so a peer cannot
+  evade scoring by alternating between IPv4 and IPv4-mapped-IPv6 forms of the
+  same address
+  ([GHSA-63wg-wjjj-7cp8](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-63wg-wjjj-7cp8)).
+  Thanks to @Haxatron for reporting the issue.
+- Drain the mempool downloader's `cancel_handles` entry when the outer
+  verification timeout fires, so the queued `Gossip::Tx(UnminedTx)` is not
+  retained until the process runs out of memory. Without the fix, a single peer
+  that gets each pushed transaction to hit `RATE_LIMIT_DELAY` could leak up to
+  ~2 MB per transaction monotonically
+  ([GHSA-65jj-fmw8-468q](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-65jj-fmw8-468q)).
+  Thanks to @AnticsDecoded for reporting the issue.
+- Pop Sapling/Orchard subtrees when popping non-finalized tip
+  ([GHSA-2gf8-q9rr-jq3h](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-2gf8-q9rr-jq3h)).
+  Thanks to @dingledropper for reporting the issue.
 
 ### Added
 
 - Startup warning on Linux when `net.ipv4.tcp_slow_start_after_idle` is enabled (which resets TCP congestion windows between block requests and significantly reduces single-peer block-propagation throughput on long-haul links), with a "Linux TCP tuning for block propagation" troubleshooting section ([#10513](https://github.com/ZcashFoundation/zebra/pull/10513))
+- Support for ZIP-213 (Shielded Coinbase) ([#10048](https://github.com/ZcashFoundation/zebra/pull/10048))
+
+### Changed
+
+- Renamed `testnet_parameters` in the network config; use `[network.params]`
+  instead ([#10051](https://github.com/ZcashFoundation/zebra/pull/10051)). The
+  old format is still accepted.
+
+### Fixed
+
+- Avoid panicking in the address-book ban path when `network.max_connections_per_ip > 1`. Guard the optional `most_recent_by_ip` cache instead of unwrapping it, so a ban-threshold misbehavior update no longer crashes the address-book updater and poisons the shared mutex ([#10589](https://github.com/ZcashFoundation/zebra/pull/10589))
+- Propagate transaction-level value-balance errors from `Block::chain_value_pool_change()` instead of silently dropping them. The previous `flat_map(Result)` aggregation relied on `Result<T, E>: IntoIterator` and yielded zero items on `Err`, so a failing transaction was omitted from the block sum rather than surfacing as a `ValueBalanceError` ([#10590](https://github.com/ZcashFoundation/zebra/pull/10590))
+- Solve Rust 1.97 beta clippy lints ([#10644](https://github.com/ZcashFoundation/zebra/pull/10644))
+
+### Contributors
+
+Thank you to everyone who contributed to this release, we couldn't make Zebra without you:
+@ValarDragon, @andres-pcg, @conradoplg, @dingledropper, @evan-forbes, @gustavovalverde, @oxarbitrage, @syszery, @upbqdn, @zmanian.
 
 ## [Zebra 4.4.1](https://github.com/ZcashFoundation/zebra/releases/tag/v4.4.1) - 2026-05-04
 
@@ -70,6 +1056,9 @@ operators update to 4.4.0.
   `FindHeaders` responses, freeing fanout slots for useful peers. Stall
   classification happens inside `PeerSet::route_p2c`, so coverage spans both
   request types without a separate per-IP guard.
+- Prevent sync restart from poisoning the peer inventory registry ([GHSA-gvjc-3w7c-92jx](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-gvjc-3w7c-92jx)).
+- Score and penalize peers that send consensus-invalid blocks ([GHSA-rj6c-83wx-jxf2](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-rj6c-83wx-jxf2), [GHSA-hwxr-r2v4-9f2p](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-hwxr-r2v4-9f2p)).
+- Cap pre-handshake message body length in Codec to 1 KB ([GHSA-h72h-ppcx-998p](https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-h72h-ppcx-998p)).
 
 ### Added
 
@@ -81,6 +1070,10 @@ operators update to 4.4.0.
 - Refreshed the Sentry/OpenTelemetry observability stack ([#10490](https://github.com/ZcashFoundation/zebra/pull/10490)): Sentry SDK upgraded to `0.47` (transport switched from `reqwest` to `ureq`); Sentry events now carry `SENTRY_ENVIRONMENT`, `git.ref`, `git.sha`, and CI context (`CI_PR_NUMBER`, `CI_TEST_ID`, `GITHUB_*`) when present; `opentelemetry` is now part of the `default-release-binaries` feature set, with export still gated on `OTEL_EXPORTER_OTLP_ENDPOINT` (or the tracing config); and `zebrad::sentry` is now crate-private.
 - Upgraded the librustzcash crate cohort (`equihash` 0.3, `orchard` 0.13, `sapling-crypto` 0.7, `zcash_address` 0.11, `zcash_encoding` 0.4, `zcash_keys` 0.13, `zcash_primitives` 0.27, `zcash_proofs` 0.27, `zcash_protocol` 0.8, `zcash_transparent` 0.7) to the 2026-04 release wave, which migrates off the yanked `core2` crate to `corez 0.1.1` and clears RUSTSEC-2026-0105 ([#10522](https://github.com/ZcashFoundation/zebra/pull/10522)).
 - Bumped workspace MSRV from 1.85.0 to 1.85.1, required by the new librustzcash releases. Also bumped `zebrad` MSRV from 1.89 to 1.91, required by `cargo-platform 0.3.3` (transitively via `vergen-git2`).
+- Upgraded `ed25519-zebra` from 4.0 to 4.2
+- Upgraded `console-subscriber` from 0.4 to 0.5
+- Upgraded `toml` from 0.9 to 1.0
+- Upgraded `opentelemetry` from 0.28 to 0.31, `opentelemetry_sdk` from 0.28 to 0.31, `opentelemetry-otlp` from 0.28 to 0.31, `tracing-opentelemetry` from 0.29 to 0.32
 
 ### Fixed
 

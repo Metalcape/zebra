@@ -22,12 +22,15 @@ extern crate tracing;
 pub mod config;
 // Most constants are exported by default
 pub mod constants;
+pub mod metrics;
 
 // Allow use in external tests
 #[cfg(any(test, feature = "proptest-impl"))]
 pub mod arbitrary;
 
 mod error;
+#[cfg(any(test, feature = "proptest-impl"))]
+pub mod mock;
 mod request;
 mod response;
 mod service;
@@ -39,22 +42,27 @@ pub use config::{
     check_and_delete_old_databases, check_and_delete_old_state_databases,
     database_format_version_on_disk, state_database_format_version_on_disk, Config,
 };
-pub use constants::{state_database_format_version_in_code, MAX_BLOCK_REORG_HEIGHT};
+pub use constants::{
+    state_database_format_version_in_code, MAX_BLOCK_REORG_HEIGHT, MAX_NON_FINALIZED_CHAIN_FORKS,
+    MAX_NON_FINALIZED_CHAIN_FORKS_TEST_NETWORKS, MAX_NON_FINALIZED_INDEX_ENTRIES,
+    MAX_NON_FINALIZED_INDEX_ENTRIES_TEST_NETWORKS,
+};
 pub use error::{
-    BoxError, CloneError, CommitBlockError, CommitSemanticallyVerifiedError,
-    DuplicateNullifierError, ValidateContextError,
+    AwaitUtxoError, BlockReadError, BoxError, CloneError, CommitBlockError,
+    CommitCheckpointVerifiedError, CommitSemanticallyVerifiedError, DuplicateNullifierError,
+    StateInitError, ValidateContextError,
 };
 pub use request::{
-    CheckpointVerifiedBlock, CommitSemanticallyVerifiedBlockRequest, HashOrHeight, MappedRequest,
-    ReadRequest, Request, SemanticallyVerifiedBlock,
+    AwaitUtxoRequest, CheckpointVerifiedBlock, CommitSemanticallyVerifiedBlockRequest,
+    HashOrHeight, MappedRequest, ReadRequest, Request, SemanticallyVerifiedBlock,
 };
 
 #[cfg(feature = "indexer")]
 pub use request::Spend;
 
 pub use response::{
-    AnyTx, GetBlockTemplateChainInfo, KnownBlock, MinedTx, NonFinalizedBlocksListener,
-    ReadResponse, Response,
+    AnyTx, GetBlockTemplateChainInfo, KnownBlock, MinedTx, MiningCandidateChanges,
+    MiningCandidateGuard, NonFinalizedBlocksListener, ReadResponse, Response,
 };
 pub use service::{
     chain_tip::{ChainTipBlock, ChainTipChange, ChainTipSender, LatestChainTip, TipAction},
@@ -62,6 +70,7 @@ pub use service::{
     finalized_state::FinalizedState,
     init, init_read_only,
     non_finalized_state::NonFinalizedState,
+    read::{AddressUtxos, PqKeyUtxos},
     spawn_init_read_only,
     watch_receiver::WatchReceiver,
     OutputLocation, ReadState, State, TransactionIndex, TransactionLocation,
@@ -71,6 +80,10 @@ pub use service::{
 #[cfg(any(test, feature = "proptest-impl"))]
 pub use service::finalized_state::{ReadDisk, TypedColumnFamily, WriteTypedBatch};
 
+// Allow external tests to write prepared blocks directly to a database
+#[cfg(any(test, feature = "proptest-impl"))]
+pub use request::{FinalizedBlock, Treestate};
+
 pub use service::{
     finalized_state::{DiskWriteBatch, FromDisk, IntoDisk, WriteDisk, ZebraDb},
     ReadStateService,
@@ -79,7 +92,7 @@ pub use service::{
 // Allow use in external tests
 #[cfg(any(test, feature = "proptest-impl"))]
 pub use service::{
-    arbitrary::{populated_state, CHAIN_TIP_UPDATE_WAIT_LIMIT},
+    arbitrary::{populated_state, populated_state_with_debug, CHAIN_TIP_UPDATE_WAIT_LIMIT},
     finalized_state::{RawBytes, KV, MAX_ON_DISK_HEIGHT},
     init_test, init_test_services,
 };

@@ -21,6 +21,12 @@ mod prop;
 mod vector;
 
 impl Mempool {
+    /// Lets the mempool start on sync status alone, for tests whose best tip is an old
+    /// Mainnet block.
+    pub fn skip_tip_age_check(&mut self) {
+        self.skip_tip_age_check = true;
+    }
+
     /// Get the storage field of the mempool for testing purposes.
     pub fn storage(&mut self) -> &mut Storage {
         match &mut self.active_state {
@@ -47,11 +53,11 @@ impl Mempool {
         self.dummy_call().await;
     }
 
-    /// Disable the mempool by pretending the synchronization is far from the tip.
-    pub async fn disable(&mut self, recent_syncs: &mut RecentSyncLengths) {
+    /// Pretend the synchronization is far from the tip and poll the mempool.
+    async fn sync_far_from_tip(&mut self, recent_syncs: &mut RecentSyncLengths) {
         // Pretend we're far from the tip
         SyncStatus::sync_far_from_tip(recent_syncs);
-        // Make a dummy request to poll the mempool and make it disable itself
+        // Make a dummy request to poll the mempool.
         self.dummy_call().await;
     }
 
@@ -107,7 +113,7 @@ pub fn standard_verified_unmined_tx_strategy() -> BoxedStrategy<VerifiedUnminedT
         .prop_map(|mut transaction| {
             standardize_transaction(&mut transaction);
 
-            let unmined_tx = UnminedTx::from(transaction);
+            let unmined_tx = UnminedTx::from(std::sync::Arc::new(transaction));
             let miner_fee = unmined_tx.conventional_fee;
 
             VerifiedUnminedTx::new(unmined_tx, miner_fee, 0, 0, std::sync::Arc::new(vec![]))
@@ -121,16 +127,25 @@ pub fn standardize_transaction(transaction: &mut Transaction) {
     let lock_script = standard_lock_script();
     let output_value = Amount::<NonNegative>::try_from(10_000).expect("valid amount");
 
-    for input in transaction.inputs_mut() {
+    // Rebuild inputs with cleared unlock scripts.
+    let mut inputs = transaction.inputs();
+    for input in &mut inputs {
         if let transparent::Input::PrevOut { unlock_script, .. } = input {
             *unlock_script = transparent::Script::new(&[]);
         }
     }
 
-    for output in transaction.outputs_mut() {
+    // Rebuild outputs with standardized lock scripts and values.
+    let mut outputs = transaction.outputs();
+    for output in &mut outputs {
         output.lock_script = lock_script.clone();
         output.value = output_value;
     }
+
+    *transaction = transaction
+        .clone()
+        .with_transparent_inputs(inputs)
+        .with_transparent_outputs(outputs);
 }
 
 fn standard_lock_script() -> transparent::Script {

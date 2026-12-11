@@ -124,20 +124,6 @@ pub struct Config {
     /// This is intended for testing scenarios where blocks are committed rapidly and the
     /// async backup task may not flush all blocks before shutdown.
     pub debug_skip_non_finalized_state_backup_task: bool,
-
-    // Elasticsearch configs
-    //
-    #[cfg(feature = "elasticsearch")]
-    /// The elasticsearch database url.
-    pub elasticsearch_url: String,
-
-    #[cfg(feature = "elasticsearch")]
-    /// The elasticsearch database username.
-    pub elasticsearch_username: String,
-
-    #[cfg(feature = "elasticsearch")]
-    /// The elasticsearch database password.
-    pub elasticsearch_password: String,
 }
 
 fn gen_temp_path(prefix: &str) -> PathBuf {
@@ -159,7 +145,7 @@ impl Config {
     ) -> PathBuf {
         let db_kind = db_kind.as_ref();
         let major_version = format!("v{major_version}");
-        let net_dir = network.lowercase_name();
+        let net_dir = network.directory_name();
 
         if self.ephemeral {
             gen_temp_path(&format!("zebra-{db_kind}-{major_version}-{net_dir}-"))
@@ -181,7 +167,7 @@ impl Config {
             return None;
         }
 
-        let net_dir = network.lowercase_name();
+        let net_dir = network.directory_name();
         Some(self.cache_dir.join("non_finalized_state").join(net_dir))
     }
 
@@ -219,12 +205,6 @@ impl Default for Config {
             debug_stop_at_height: None,
             debug_validity_check_interval: None,
             debug_skip_non_finalized_state_backup_task: false,
-            #[cfg(feature = "elasticsearch")]
-            elasticsearch_url: "https://localhost:9200".to_string(),
-            #[cfg(feature = "elasticsearch")]
-            elasticsearch_username: "elastic".to_string(),
-            #[cfg(feature = "elasticsearch")]
-            elasticsearch_password: "".to_string(),
         }
     }
 }
@@ -296,7 +276,7 @@ fn delete_old_databases(config: Config, db_kind: String, major_version: u64, net
     // Check and remove the network path.
     assert_eq!(
         db_path.file_name(),
-        Some(network.lowercase_name().as_ref()),
+        Some(network.directory_name().as_ref()),
         "unexpected database network path structure"
     );
     assert!(db_path.pop());
@@ -440,7 +420,7 @@ pub fn state_database_format_version_on_disk(
 /// returns `Ok(Some(major_version.0.0))`.
 /// (This happens even if the database directory was just newly created.)
 ///
-/// If there is no existing on-disk database, returns `Ok(None)`.
+/// If there is no existing on-disk database, or `config` is ephemeral, returns `Ok(None)`.
 ///
 /// This is the format of the data on disk, the version
 /// implemented by the running Zebra code can be different.
@@ -450,6 +430,11 @@ pub fn database_format_version_on_disk(
     major_version: u64,
     network: &Network,
 ) -> Result<Option<Version>, BoxError> {
+    // Each ephemeral database is created in a new temporary directory when it is opened.
+    if config.ephemeral {
+        return Ok(None);
+    }
+
     let version_path = config.version_file_path(&db_kind, major_version, network);
     let db_path = config.db_path(db_kind, major_version, network);
 
@@ -506,7 +491,8 @@ pub(crate) fn database_format_version_at_path(
 // Hide this destructive method from the public API, except in tests.
 #[allow(unused_imports)]
 pub(crate) use hidden::{
-    write_database_format_version_to_disk, write_state_database_format_version_to_disk,
+    write_database_format_version_at_path, write_database_format_version_to_disk,
+    write_state_database_format_version_to_disk,
 };
 
 pub(crate) mod hidden {
@@ -558,12 +544,22 @@ pub(crate) mod hidden {
         changed_version: &Version,
         network: &Network,
     ) -> Result<(), BoxError> {
+        write_database_format_version_at_path(
+            config.version_file_path(db_kind, major_version_in_code, network),
+            changed_version,
+        )
+    }
+
+    /// Writes `changed_version` to the version file at `version_path`.
+    ///
+    /// See [`write_database_format_version_to_disk()`] for details.
+    pub(crate) fn write_database_format_version_at_path(
+        version_path: PathBuf,
+        changed_version: &Version,
+    ) -> Result<(), BoxError> {
         // Write the version file atomically so the cache is not corrupted if Zebra shuts down or
         // crashes.
-        atomic_write(
-            config.version_file_path(db_kind, major_version_in_code, network),
-            changed_version.to_string().as_bytes(),
-        )??;
+        atomic_write(version_path, changed_version.to_string().as_bytes())??;
 
         Ok(())
     }

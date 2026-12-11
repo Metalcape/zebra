@@ -1,14 +1,17 @@
 use proptest::{collection::vec, prelude::*};
 
 use crate::{
+    amount::{Amount, NonNegative},
     block,
     parameters::NetworkKind,
     serialization::TrustedPreallocate,
-    transparent::{Output, OutputIndex},
+    transparent::{
+        Output, OutputIndex, PqFormat, PqInput, PqLock, PqOutput, PqScheme, Utxo, PQ_COMMITMENT_LEN,
+    },
     LedgerState,
 };
 
-use super::{Address, CoinbaseData, Input, OutPoint, Script, GENESIS_COINBASE_DATA};
+use super::{serialize::GENESIS_COINBASE_SCRIPT_SIG, Address, Input, OutPoint, Script};
 
 impl Input {
     /// Construct a strategy for creating valid-ish vecs of Inputs.
@@ -31,10 +34,10 @@ impl Arbitrary for Input {
             (vec(any::<u8>(), 1..95), any::<u32>())
                 .prop_map(move |(data, sequence)| Input::Coinbase {
                     height,
-                    data: if height == block::Height(0) {
-                        CoinbaseData(GENESIS_COINBASE_DATA.to_vec())
+                    data: if height.is_min() {
+                        GENESIS_COINBASE_SCRIPT_SIG.to_vec()
                     } else {
-                        CoinbaseData(data)
+                        data
                     },
                     sequence,
                 })
@@ -84,6 +87,71 @@ impl Arbitrary for OutputIndex {
         (0..=Output::max_allocation())
             .prop_map(OutputIndex::from_u64)
             .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for PqLock {
+    type Parameters = ();
+
+    /// Samples locks with the only defined format and scheme pair, format 0 with Bonsai.
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        any::<[u8; PQ_COMMITMENT_LEN]>()
+            .prop_map(|commitment| PqLock {
+                format: PqFormat::ZERO,
+                scheme: PqScheme::BONSAI,
+                commitment,
+            })
+            .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for PqOutput {
+    type Parameters = ();
+
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        (any::<Amount<NonNegative>>(), any::<PqLock>())
+            .prop_map(|(value, lock)| PqOutput::new(value, lock))
+            .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for PqInput {
+    type Parameters = ();
+
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        (any::<OutPoint>(), any::<u32>(), any::<Script>())
+            .prop_map(|(outpoint, sequence, unlock_script)| PqInput {
+                outpoint,
+                sequence,
+                unlock_script,
+            })
+            .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for Utxo {
+    type Parameters = ();
+
+    /// Samples legacy and post-quantum coins, mostly legacy.
+    ///
+    /// A post-quantum coin comes from [`Utxo::new_pq`], so its legacy output always holds the
+    /// placeholder script.
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        let legacy = (any::<Output>(), any::<block::Height>(), any::<bool>())
+            .prop_map(|(output, height, from_coinbase)| Utxo::new(output, height, from_coinbase));
+        let pq = (any::<PqOutput>(), any::<block::Height>(), any::<bool>()).prop_map(
+            |(output, height, from_coinbase)| Utxo::new_pq(output, height, from_coinbase),
+        );
+
+        prop_oneof![3 => legacy, 1 => pq].boxed()
     }
 
     type Strategy = BoxedStrategy<Self>;

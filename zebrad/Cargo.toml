@@ -1,7 +1,7 @@
 [package]
 # Crate metadata
 name = "zebrad"
-version = "4.4.1"
+version = "8.0.0-rc.1"
 authors.workspace = true
 description = "The Zcash Foundation's independent, consensus-compatible implementation of a Zcash node"
 license.workspace = true
@@ -16,6 +16,7 @@ categories = ["command-line-utilities", "cryptography::cryptocurrencies"]
 
 # Settings that impact compilation
 edition.workspace = true
+autotests = false
 
 # Zebra can have a higher MSRV than the other crates since it is a binary.
 rust-version = "1.91"
@@ -31,6 +32,14 @@ default-run = "zebrad"
 pre-release-replacements = [
   {file="../README.md", search="--tag [a-z0-9\\.-]+", replace="--tag v{{version}}"},
 ]
+
+# `cargo binstall zebrad` fetches the release archives built by release-binaries.yml.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }{ archive-suffix }"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+# cargo-binstall cannot verify Sigstore signatures, so never fall back to third-party QuickInstall builds.
+disabled-strategies = ["quick-install"]
 
 [package.metadata.docs.rs]
 
@@ -48,6 +57,15 @@ features = [
     "sentry",
     "indexer",
 ]
+
+[[test]]
+name = "zebrad-tests"
+path = "tests/main.rs"
+
+[[bench]]
+name = "telemetry"
+harness = false
+required-features = ["sentry", "prometheus"]
 
 [features]
 # In release builds, don't compile debug logging code, to improve performance.
@@ -70,13 +88,8 @@ internal-miner = [
     "zebra-rpc/internal-miner",
 ]
 
-# Experimental elasticsearch indexing
-elasticsearch = [
-    "zebra-state/elasticsearch",
-]
-
 # Tracing and monitoring
-sentry = ["dep:sentry"]
+sentry = ["dep:sentry", "metrics-util"]
 journald = ["tracing-journald"]
 filter-reload = []
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
@@ -89,7 +102,7 @@ progress-bar = [
     "zebra-network/progress-bar",
 ]
 
-prometheus = ["metrics-exporter-prometheus"]
+prometheus = ["metrics-exporter-prometheus", "metrics-util"]
 
 # Production features that modify dependency behaviour
 
@@ -141,31 +154,22 @@ lightwalletd-grpc-tests = ["tonic-prost-build"]
 # https://github.com/tokio-rs/console/blob/main/console-subscriber/README.md#enabling-tokio-instrumentation
 tokio-console = ["console-subscriber"]
 
-tx_v6 = ["zebra-chain/tx_v6", "zebra-state/tx_v6", "zebra-consensus/tx_v6", "zebra-rpc/tx_v6"]
-
-# Enable the C++/Rust comparison interpreter. See zebra-script/Cargo.toml for
-# details. This should be only used for testing.
-comparison-interpreter = ["zebra-script/comparison-interpreter"]
-
 [dependencies]
-zebra-chain = { path = "../zebra-chain", version = "7.0.0" }
-zebra-consensus = { path = "../zebra-consensus", version = "6.0.0" }
-zebra-network = { path = "../zebra-network", version = "6.0.0" }
-zebra-node-services = { path = "../zebra-node-services", version = "5.0.0", features = ["rpc-client"] }
-zebra-rpc = { path = "../zebra-rpc", version = "7.0.0" }
-zebra-state = { path = "../zebra-state", version = "6.0.0" }
-# zebra-script is not used directly, but we list it here to enable the
-# "comparison-interpreter" feature. (Feature unification will take care of
-# enabling it in the other imports of zcash-script.)
-zebra-script = { path = "../zebra-script", version = "6.0.1" }
+zebra-chain = { path = "../zebra-chain", version = "19.0.0" }
+zebra-consensus = { path = "../zebra-consensus", version = "23.0.0" }
+zebra-network = { path = "../zebra-network", version = "20.0.0" }
+zebra-node-services = { path = "../zebra-node-services", version = "18.0.0" }
+zebra-rpc = { path = "../zebra-rpc", version = "24.0.0" }
+zebra-state = { path = "../zebra-state", version = "21.0.0" }
+zebra-script = { path = "../zebra-script", version = "19.0.0" }
 zcash_script = { workspace = true }
 
 # Required for crates.io publishing, but it's only used in tests
-zebra-utils = { path = "../zebra-utils", version = "6.0.0", optional = true }
+zebra-utils = { path = "../zebra-utils", version = "11.1.1", optional = true }
 
 abscissa_core = { workspace = true }
 clap = { workspace = true, features = ["cargo"] }
-chrono = { workspace = true, features = ["clock", "std"] }
+chrono = { workspace = true }
 humantime-serde = { workspace = true }
 indexmap = { workspace = true }
 lazy_static = { workspace = true }
@@ -175,8 +179,7 @@ toml = { workspace = true }
 
 futures = { workspace = true }
 rayon = { workspace = true }
-tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros", "tracing", "signal"] }
-tokio-stream = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros", "tracing", "signal", "process"] }
 tower = { workspace = true, features = ["hedge", "limit"] }
 pin-project = { workspace = true }
 
@@ -185,15 +188,24 @@ color-eyre = { workspace = true, features = ["issue-url"] }
 thiserror = { workspace = true }
 
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tracing-log = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-error = { workspace = true }
-tracing-futures = { workspace = true }
 tracing = { workspace = true }
 
 metrics = { workspace = true }
 
 dirs = { workspace = true }
-atty = { workspace = true }
+
+# zcashd-compat sidecar supervision dependencies
+reqwest = { workspace = true, default-features = false, features = ["blocking", "rustls-tls"] }
+sha2 = { workspace = true }
+hex = { workspace = true }
+flate2 = "1.1"
+tar = "0.4"
+nix = { workspace = true, features = ["fs", "signal", "process"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 # Health check server dependencies
 hyper = { workspace = true, features = ["server", "http1"] }
@@ -203,14 +215,13 @@ hyper-util = { workspace = true, features = ["service", "server", "tokio"] }
 # Configuration management
 config = { workspace = true }
 
-num-integer = { workspace = true }
 rand = { workspace = true }
 
 # prod feature internal-miner
 thread-priority = { workspace = true, optional = true }
 
 # prod feature sentry
-sentry = { workspace = true, features = ["backtrace", "contexts", "logs", "rustls", "tracing", "ureq"], optional = true }
+sentry = { workspace = true, features = ["backtrace", "contexts", "logs", "metrics", "rustls", "tracing", "ureq"], optional = true }
 
 # prod feature flamegraph
 tracing-flame = { workspace = true, optional = true }
@@ -231,6 +242,9 @@ bytes = { workspace = true }
 # prod feature prometheus
 metrics-exporter-prometheus = { workspace = true, features = ["http-listener"], optional = true }
 
+# prod features prometheus and sentry
+metrics-util = { workspace = true, features = ["registry"], optional = true }
+
 # prod feature release_max_level_info
 #
 # zebrad uses tracing for logging,
@@ -250,6 +264,10 @@ console-subscriber = { workspace = true, optional = true }
 
 derive-new.workspace = true
 
+# `metrics-process` 2.4.3 writes through a dangling pointer when it reads memory on Windows.
+[target.'cfg(not(windows))'.dependencies]
+metrics-process = { workspace = true }
+
 [build-dependencies]
 vergen-git2 = { workspace = true, features = ["cargo", "rustc"] }
 
@@ -258,19 +276,15 @@ tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
 abscissa_core = { workspace = true, features = ["testing"] }
-hex = { workspace = true }
 hex-literal = { workspace = true }
 jsonrpsee-types = { workspace = true }
-once_cell = { workspace = true }
 regex = { workspace = true }
-insta = { workspace = true, features = ["json"] }
-bytes = { workspace = true }
-http-body-util = { workspace = true }
-hyper-util = { workspace = true }
+insta = { workspace = true, features = ["json", "redactions"] }
+criterion = { workspace = true, features = ["html_reports"] }
+strum = { workspace = true }
 
 # zebra-rpc needs the preserve_order feature, it also makes test results more stable
 serde_json = { workspace = true, features = ["preserve_order"] }
-tempfile = { workspace = true }
 
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
@@ -278,7 +292,11 @@ tracing-test = { workspace = true, features = ["no-env-filter"] }
 tokio = { workspace = true, features = ["full", "tracing", "test-util"] }
 tokio-stream = { workspace = true }
 
-zcash_keys = { workspace = true }
+# test feature sentry
+sentry = { workspace = true, features = ["test"] }
+
+# test feature opentelemetry
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 # test feature lightwalletd-grpc-tests
 prost = { workspace = true }
@@ -288,15 +306,17 @@ tonic-prost = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
 
-# enable span traces and track caller in tests
-color-eyre = { workspace = true }
+# Regtest tests build V7 transactions that pay a fee from their transparent value pool
+zcash_primitives = { workspace = true }
+zcash_protocol = { workspace = true }
 
-zebra-chain = { path = "../zebra-chain", version = "7.0.0", features = ["proptest-impl"] }
-zebra-consensus = { path = "../zebra-consensus", version = "6.0.0", features = ["proptest-impl"] }
-zebra-network = { path = "../zebra-network", version = "6.0.0", features = ["proptest-impl"] }
-zebra-state = { path = "../zebra-state", version = "6.0.0", features = ["proptest-impl"] }
+zebra-chain = { path = "../zebra-chain", features = ["proptest-impl", "json-conversion"] }
+zebra-consensus = { path = "../zebra-consensus", features = ["proptest-impl"] }
+zebra-network = { path = "../zebra-network", features = ["proptest-impl"] }
+zebra-state = { path = "../zebra-state", features = ["proptest-impl"] }
+zebra-node-services = { path = "../zebra-node-services", features = ["rpc-client"] }
 
-zebra-test = { path = "../zebra-test", version = "3.0.0" }
+zebra-test = { path = "../zebra-test" }
 
 # Used by the checkpoint generation tests via the zebra-checkpoints feature
 # (the binaries in this crate won't be built unless their features are enabled).
@@ -307,7 +327,7 @@ zebra-test = { path = "../zebra-test", version = "3.0.0" }
 # When `-Z bindeps` is stabilised, enable this binary dependency instead:
 # https://github.com/rust-lang/cargo/issues/9096
 # zebra-utils { path = "../zebra-utils", artifact = "bin:zebra-checkpoints" }
-zebra-utils = { path = "../zebra-utils", version = "6.0.0" }
+zebra-utils = { path = "../zebra-utils" }
 
 [package.metadata.cargo-udeps.ignore]
 # These dependencies are false positives - they are actually used

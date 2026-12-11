@@ -1,6 +1,6 @@
 [package]
 name = "zebra-chain"
-version = "7.0.0"
+version = "19.0.0"
 authors.workspace = true
 description = "Core Zcash data structures"
 license.workspace = true
@@ -27,34 +27,35 @@ json-conversion = [
 
 # Async error handling convenience traits
 async-error = [
+    "dep:futures",
     "tokio",
 ]
 
 # Experimental internal miner support
-internal-miner = ["equihash/solver"]
-
-# Experimental elasticsearch support
-elasticsearch = []
+internal-miner = ["equihash/solver", "equihash/unsafe-solver"]
 
 # Test-only features
 
 proptest-impl = [
+    "dep:futures",
     "proptest",
     "proptest-derive",
     "rand",
     "rand_chacha",
     "tokio/tracing",
     "zebra-test",
+    "nonempty",
+    "sapling-crypto/test-dependencies",
+    "dep:zpq-blake2-160",
 ]
 
 bench = ["zebra-test"]
-
-tx_v6 = []
 
 [dependencies]
 
 derive-getters = { workspace = true, features = ["auto_copy_getters"] }
 lazy_static = { workspace = true }
+mset.workspace = true
 tempfile = { workspace = true }
 bitvec = { workspace = true }
 bitflags = { workspace = true }
@@ -70,10 +71,8 @@ group = { workspace = true }
 incrementalmerkletree.workspace = true
 jubjub = { workspace = true }
 dirs = { workspace = true }
-num-integer = { workspace = true }
 primitive-types = { workspace = true }
 rand_core = { workspace = true }
-ripemd = { workspace = true }
 # Matches version used by hdwallet
 secp256k1 = { workspace = true, features = ["serde"] }
 sha2 = { workspace = true, features = ["compress"] }
@@ -84,24 +83,24 @@ bech32 = { workspace = true }
 zcash_script.workspace = true
 
 # ECC deps
-halo2 = { package = "halo2_proofs", version = "0.3" }
+halo2 = { workspace = true }
 orchard.workspace = true
-zcash_encoding.workspace = true
+nonempty = { workspace = true, optional = true }
 zcash_history.workspace = true
 zcash_note_encryption = { workspace = true }
 zcash_primitives = { workspace = true, features = ["transparent-inputs"] }
 sapling-crypto.workspace = true
 zcash_protocol.workspace = true
 zcash_address.workspace = true
-zcash_transparent.workspace = true
-sinsemilla = { version = "0.1" }
+f4jumble.workspace = true
+zcash_transparent = { workspace = true }
+sinsemilla = { workspace = true, features = ["merkle-table"] }
 
 # Time
-chrono = { workspace = true, features = ["clock", "std", "serde"] }
+chrono = { workspace = true, features = ["serde"] }
 humantime = { workspace = true }
 
 # Error Handling & Formatting
-static_assertions = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
@@ -112,10 +111,10 @@ serde_with = { workspace = true }
 serde-big-array = { workspace = true }
 
 # Processing
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 itertools = { workspace = true }
 rayon = { workspace = true }
-strum = { version = "0.27.2", features = ["derive"] }
+strum = { workspace = true, features = ["derive"] }
 
 # ZF deps
 ed25519-zebra = { workspace = true }
@@ -134,29 +133,37 @@ proptest-derive = { workspace = true, optional = true }
 
 rand = { workspace = true, optional = true }
 rand_chacha = { workspace = true, optional = true }
+zpq-blake2-160 = { workspace = true, optional = true, features = ["sign"] }
 
-zebra-test = { path = "../zebra-test/", version = "3.0.0", optional = true }
-bounded-vec = { version = "0.9.0", features = ["serde"] }
+zebra-test = { path = "../zebra-test/", version = "6.2.0", optional = true }
+bounded-vec = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+sinsemilla = { workspace = true, features = ["test-dependencies"] }
+# The mock Sapling provers, for building V7 coinbase transactions in tests
+sapling-crypto = { workspace = true, features = ["test-dependencies"] }
 # Benchmarks
 criterion = { workspace = true, features = ["html_reports"] }
 
 # Error Handling & Formatting
 color-eyre = { workspace = true }
 spandoc = { workspace = true }
-tracing = { workspace = true }
 
 # Make the optional testing dependencies required
+futures = { workspace = true }
 proptest = { workspace = true }
 proptest-derive = { workspace = true }
+nonempty = { workspace = true }
+serde_json = { workspace = true }
 
 rand = { workspace = true }
 rand_chacha = { workspace = true }
+ripemd = { workspace = true }
+zpq-blake2-160 = { workspace = true, features = ["sign"] }
 
 tokio = { workspace = true, features = ["full", "tracing", "test-util"] }
 
-zebra-test = { path = "../zebra-test/", version = "3.0.0" }
+zebra-test = { path = "../zebra-test/" }
 
 [[bench]]
 name = "block"
@@ -169,6 +176,10 @@ harness = false
 
 [[bench]]
 name = "transaction"
+harness = false
+
+[[bench]]
+name = "note_commitment_tree"
 harness = false
 
 [lints]

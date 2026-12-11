@@ -14,6 +14,14 @@ set -eo pipefail
 : "${ZEBRA_STATE__CACHE_DIR:=${HOME}/.cache/zebra}"
 : "${ZEBRA_RPC__COOKIE_DIR:=${HOME}/.cache/zebra}"
 
+# ZCASHD_COMPAT_ENABLED was the opt-in for the removed zcashd-compat image. Warn
+# rather than exit: saved commands also pass --zcashd-compat, which still works.
+case "${ZCASHD_COMPAT_ENABLED:-}" in
+true | TRUE | 1 | yes | YES | on | ON)
+  echo "WARNING: ZCASHD_COMPAT_ENABLED is no longer supported and is ignored; pass --zcashd-compat or set ZEBRA_ZCASHD_COMPAT__ENABLED=true instead" >&2
+  ;;
+esac
+
 # Use setpriv to drop privileges and execute the given command as the specified UID:GID
 exec_as_user() {
   user=$(id -u)
@@ -50,10 +58,32 @@ create_owned_directory() {
   fi
 }
 
-# Create and own cache and config directories based on ZEBRA_* environment variables
-[[ -n ${ZEBRA_STATE__CACHE_DIR} ]] && create_owned_directory "${ZEBRA_STATE__CACHE_DIR}"
-[[ -n ${ZEBRA_RPC__COOKIE_DIR} ]] && create_owned_directory "${ZEBRA_RPC__COOKIE_DIR}"
-[[ -n ${ZEBRA_TRACING__LOG_FILE} ]] && create_owned_directory "$(dirname "${ZEBRA_TRACING__LOG_FILE}")"
+# Prepares a zcashd datadir mount without a recursive chown.
+#
+# The datadir can be a large pre-synced tree (blocks/chainstate), so chowning
+# it recursively on every start would be slow and would re-own files a host
+# zcashd may still use. Only the top-level directory is chowned so zcashd can
+# create its files, and a failure (e.g. a read-only inspection mount) warns
+# instead of aborting the container — zcashd surfaces a real error if it truly
+# cannot write.
+create_owned_zcashd_datadir() {
+  local dir="$1"
+  [[ -z ${dir} ]] && return
+
+  mkdir -p "${dir}" || exit_error "Failed to create zcashd datadir: ${dir}"
+  chown "${UID}:${GID}" "${dir}" 2>/dev/null ||
+    echo "WARNING: could not chown zcashd datadir ${dir}; relying on existing permissions" >&2
+}
+
+# Create and own cache and config directories based on ZEBRA_* environment
+# variables. Only root can do this; a non-root start relies on pre-provisioned
+# permissions and lets zebrad create and check the directories itself.
+if [[ $(id -u) == '0' ]]; then
+  [[ -n ${ZEBRA_STATE__CACHE_DIR} ]] && create_owned_directory "${ZEBRA_STATE__CACHE_DIR}"
+  [[ -n ${ZEBRA_RPC__COOKIE_DIR} ]] && create_owned_directory "${ZEBRA_RPC__COOKIE_DIR}"
+  [[ -n ${ZEBRA_ZCASHD_COMPAT__ZCASHD_DATADIR:-} ]] && create_owned_zcashd_datadir "${ZEBRA_ZCASHD_COMPAT__ZCASHD_DATADIR}"
+  [[ -n ${ZEBRA_TRACING__LOG_FILE} ]] && create_owned_directory "$(dirname "${ZEBRA_TRACING__LOG_FILE}")"
+fi
 
 # --- Optional config file support ---
 # If provided, pass a config file path through to zebrad via CONFIG_FILE_PATH.
@@ -76,13 +106,23 @@ case "$1" in
   ;;
 test)
   shift
+  # Match the image build, which leaves SHORT_SHA unset when it's empty, so cargo doesn't
+  # rebuild zebrad. See the `tests` stage in the Dockerfile.
+  [[ -n "${SHORT_SHA:-}" ]] || unset SHORT_SHA
   if [[ "$1" == "zebrad" ]]; then
     shift
     exec_as_user zebrad "${CONFIG_ARGS[@]}" "$@"
   elif [[ -n "${NEXTEST_PROFILE}" ]]; then
-    # All test filtering and scoping logic is handled by .config/nextest.toml
-    echo "Running tests with nextest profile: ${NEXTEST_PROFILE}"
-    exec_as_user cargo nextest run --locked --release --features "${FEATURES}" --run-ignored=all --hide-progress-bar
+    if [[ "${NEXTEST_PROFILE}" == "e2e" && -z "${NEXTEST_FILTER}" ]]; then
+      exit_error "NEXTEST_FILTER is required when NEXTEST_PROFILE=${NEXTEST_PROFILE}"
+    fi
+
+    FILTER_ARGS=()
+    if [[ -n "${NEXTEST_FILTER}" ]]; then
+      FILTER_ARGS=(--filter-expr "${NEXTEST_FILTER}")
+    fi
+    echo "Running tests with profile=${NEXTEST_PROFILE} filter=${NEXTEST_FILTER:-all}"
+    exec_as_user cargo nextest run --profile "${NEXTEST_PROFILE}" --locked --release --features "${FEATURES}" --run-ignored=all --hide-progress-bar "${FILTER_ARGS[@]}"
   else
     exec_as_user "$@"
   fi

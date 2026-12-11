@@ -1,6 +1,9 @@
 //! Fixed test cases for MetaAddr and MetaAddrChange.
 
-use std::time::{Duration, Instant};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::{Duration, Instant},
+};
 
 use chrono::Utc;
 
@@ -10,8 +13,11 @@ use zebra_chain::{
 };
 
 use crate::{
-    constants::{CONCURRENT_ADDRESS_CHANGE_PERIOD, MAX_PEER_ACTIVE_FOR_GOSSIP},
-    protocol::types::PeerServices,
+    constants::{
+        CONCURRENT_ADDRESS_CHANGE_PERIOD, MAX_PEER_ACTIVE_FOR_GOSSIP, MIN_PEER_RECONNECTION_DELAY,
+    },
+    meta_addr::{MetaAddrChange, PeerAddrState},
+    protocol::{external::canonical_peer_addr, types::PeerServices},
     PeerSocketAddr,
 };
 
@@ -30,7 +36,7 @@ fn sanitize_extremes() {
 
     let min_time_entry = MetaAddr {
         addr: "127.0.0.1:8233".parse().unwrap(),
-        services: Default::default(),
+        services: Some(PeerServices::NODE_NETWORK),
         untrusted_last_seen: Some(u32::MIN.into()),
         last_response: Some(u32::MIN.into()),
         rtt: Some(Duration::ZERO),
@@ -38,13 +44,14 @@ fn sanitize_extremes() {
         last_attempt: None,
         last_failure: None,
         last_connection_state: Default::default(),
-        misbehavior_score: Default::default(),
         is_inbound: false,
+        user_agent: None,
+        negotiated_version: None,
     };
 
     let max_time_entry = MetaAddr {
         addr: "127.0.0.1:8233".parse().unwrap(),
-        services: Default::default(),
+        services: Some(PeerServices::NODE_NETWORK),
         untrusted_last_seen: Some(u32::MAX.into()),
         last_response: Some(u32::MAX.into()),
         rtt: Some(Duration::ZERO),
@@ -52,8 +59,9 @@ fn sanitize_extremes() {
         last_attempt: None,
         last_failure: None,
         last_connection_state: Default::default(),
-        misbehavior_score: Default::default(),
         is_inbound: false,
+        user_agent: None,
+        negotiated_version: None,
     };
 
     if let Some(min_sanitized) = min_time_entry.sanitize(&Mainnet) {
@@ -62,6 +70,21 @@ fn sanitize_extremes() {
     if let Some(max_sanitized) = max_time_entry.sanitize(&Mainnet) {
         check::sanitize_avoids_leaks(&max_time_entry, &max_sanitized);
     }
+}
+
+/// Unknown services must not be replaced with `NODE_NETWORK` when gossiping an address.
+#[test]
+fn sanitize_omits_unknown_services() {
+    let _init_guard = zebra_test::init();
+
+    let now = DateTime32::now();
+    let mut peer = MetaAddr::new_initial_peer("127.0.0.1:8233".parse().unwrap())
+        .into_new_meta_addr(Instant::now(), now);
+
+    // Supply a timestamp so missing last-seen information cannot cause the rejection.
+    peer.set_untrusted_last_seen(now);
+
+    assert!(peer.sanitize(&Mainnet).is_none());
 }
 
 /// Test if a newly created local listening address is gossipable.
@@ -255,7 +278,7 @@ fn long_delayed_change_is_not_applied() {
             .expect("constant is valid");
 
     let change = MetaAddr::new_errored(address, PeerServices::NODE_NETWORK);
-    let outcome = change.apply_to_meta_addr(peer, instant_early, chrono_early);
+    let outcome = change.apply_to_meta_addr(peer.clone(), instant_early, chrono_early);
 
     assert_eq!(
         outcome, None,
@@ -298,7 +321,7 @@ fn later_revert_change_is_applied() {
             .expect("constant is valid");
 
     let change = MetaAddr::new_reconnect(address);
-    let outcome = change.apply_to_meta_addr(peer, instant_late, chrono_late);
+    let outcome = change.apply_to_meta_addr(peer.clone(), instant_late, chrono_late);
 
     assert!(
         outcome.is_some(),
@@ -339,7 +362,7 @@ fn concurrent_state_revert_change_is_not_applied() {
             .expect("constant is valid");
 
     let change = MetaAddr::new_reconnect(address);
-    let outcome = change.apply_to_meta_addr(peer, instant_early, chrono_early);
+    let outcome = change.apply_to_meta_addr(peer.clone(), instant_early, chrono_early);
 
     assert_eq!(
         outcome, None,
@@ -357,7 +380,7 @@ fn concurrent_state_revert_change_is_not_applied() {
             .expect("constant is valid");
 
     let change = MetaAddr::new_reconnect(address);
-    let outcome = change.apply_to_meta_addr(peer, instant_late, chrono_late);
+    let outcome = change.apply_to_meta_addr(peer.clone(), instant_late, chrono_late);
 
     assert_eq!(
         outcome, None,
@@ -398,7 +421,7 @@ fn concurrent_state_progress_change_is_applied() {
             .expect("constant is valid");
 
     let change = MetaAddr::new_errored(address, None);
-    let outcome = change.apply_to_meta_addr(peer, instant_early, chrono_early);
+    let outcome = change.apply_to_meta_addr(peer.clone(), instant_early, chrono_early);
 
     assert!(
         outcome.is_some(),
@@ -416,7 +439,7 @@ fn concurrent_state_progress_change_is_applied() {
             .expect("constant is valid");
 
     let change = MetaAddr::new_errored(address, None);
-    let outcome = change.apply_to_meta_addr(peer, instant_late, chrono_late);
+    let outcome = change.apply_to_meta_addr(peer.clone(), instant_late, chrono_late);
 
     assert!(
         outcome.is_some(),
@@ -447,4 +470,251 @@ fn rtt_is_stored_correctly_in_meta_addr() {
         .expect("Failed to create MetaAddr for responded peer");
 
     assert_eq!(peer.rtt, Some(rtt));
+}
+
+/// Returns an initial peer at `address` whose only connection attempt failed at `instant_now`.
+fn failed_initial_peer(
+    address: PeerSocketAddr,
+    instant_now: Instant,
+    chrono_now: chrono::DateTime<Utc>,
+) -> MetaAddr {
+    let local_now: DateTime32 = chrono_now.try_into().expect("will succeed until 2038");
+    let peer_seed = MetaAddr::new_initial_peer(address).into_new_meta_addr(instant_now, local_now);
+
+    let peer = MetaAddr::new_reconnect(address)
+        .apply_to_meta_addr(peer_seed, instant_now, chrono_now)
+        .expect("an attempt is applied to a new initial peer");
+    let peer = MetaAddr::new_errored(address, None)
+        .apply_to_meta_addr(peer, instant_now, chrono_now)
+        .expect("a failure is applied to an attempted peer");
+
+    assert_eq!(peer.last_connection_state, PeerAddrState::Failed);
+    assert!(
+        !peer.is_probably_reachable(chrono_now),
+        "a failed initial peer has no last seen time, so it is not probably reachable",
+    );
+
+    peer
+}
+
+/// Returns a gossiped change for a node at `address`, last seen at `chrono_now`.
+fn gossiped_change(address: PeerSocketAddr, chrono_now: chrono::DateTime<Utc>) -> MetaAddrChange {
+    MetaAddr::new_gossiped_meta_addr(
+        address,
+        PeerServices::NODE_NETWORK,
+        chrono_now.try_into().expect("will succeed until 2038"),
+    )
+    .new_gossiped_change()
+    .expect("a gossiped address has services")
+}
+
+/// Test that re-adding a failed initial peer makes it eligible for another connection attempt,
+/// once the reconnection delay has passed.
+#[test]
+fn readded_failed_initial_peer_is_retried_after_reconnection_delay() {
+    let _init_guard = zebra_test::init();
+
+    let instant_now = Instant::now();
+    let chrono_now = Utc::now();
+
+    let address = PeerSocketAddr::from(([192, 168, 180, 9], 10_000));
+    let peer = failed_initial_peer(address, instant_now, chrono_now);
+
+    let instant_later = instant_now + CONCURRENT_ADDRESS_CHANGE_PERIOD * 3;
+    let chrono_later = chrono_now
+        + chrono::Duration::from_std(CONCURRENT_ADDRESS_CHANGE_PERIOD * 3)
+            .expect("constant is valid");
+
+    let re_added = MetaAddr::new_initial_peer(address)
+        .apply_to_meta_addr(peer.clone(), instant_later, chrono_later)
+        .expect("re-adding a failed initial peer is applied");
+
+    assert_eq!(
+        re_added.last_connection_state,
+        PeerAddrState::NeverAttemptedGossiped
+    );
+    assert_eq!(re_added.last_attempt, peer.last_attempt);
+    assert_eq!(re_added.last_failure, peer.last_failure);
+    assert!(
+        !re_added.is_ready_for_connection_attempt(instant_later, chrono_later, &Mainnet),
+        "a re-added peer waits for the reconnection delay after its last failure",
+    );
+
+    let instant_after_delay = instant_now + MIN_PEER_RECONNECTION_DELAY + Duration::from_secs(1);
+    let chrono_after_delay = chrono_now
+        + chrono::Duration::from_std(MIN_PEER_RECONNECTION_DELAY + Duration::from_secs(1))
+            .expect("constant is valid");
+    assert!(
+        re_added.is_ready_for_connection_attempt(instant_after_delay, chrono_after_delay, &Mainnet),
+        "a re-added peer is ready after the reconnection delay",
+    );
+
+    // A gossiped change for the re-added peer keeps its connection history.
+    let gossiped = gossiped_change(address, chrono_later)
+        .apply_to_meta_addr(re_added.clone(), instant_later, chrono_later)
+        .expect("a gossiped change is merged into a never attempted peer");
+    assert_eq!(gossiped.last_failure, re_added.last_failure);
+    assert!(!gossiped.is_ready_for_connection_attempt(instant_later, chrono_later, &Mainnet));
+}
+
+/// Test that a gossiped change, unlike re-adding an initial peer, can't make a failed peer
+/// eligible for another connection attempt.
+#[test]
+fn gossiped_change_does_not_readd_failed_peer() {
+    let _init_guard = zebra_test::init();
+
+    let instant_now = Instant::now();
+    let chrono_now = Utc::now();
+
+    let address = PeerSocketAddr::from(([192, 168, 180, 9], 10_000));
+    let peer = failed_initial_peer(address, instant_now, chrono_now);
+
+    let instant_later = instant_now + CONCURRENT_ADDRESS_CHANGE_PERIOD * 3;
+    let chrono_later = chrono_now
+        + chrono::Duration::from_std(CONCURRENT_ADDRESS_CHANGE_PERIOD * 3)
+            .expect("constant is valid");
+
+    assert_eq!(
+        gossiped_change(address, chrono_later).apply_to_meta_addr(
+            peer,
+            instant_later,
+            chrono_later
+        ),
+        None,
+    );
+}
+
+/// Test that re-adding an initial peer right after it failed is applied,
+/// but the peer still waits for the reconnection delay.
+#[test]
+fn concurrent_readd_of_failed_initial_peer_keeps_reconnection_delay() {
+    let _init_guard = zebra_test::init();
+
+    let instant_now = Instant::now();
+    let chrono_now = Utc::now();
+
+    let address = PeerSocketAddr::from(([192, 168, 180, 9], 10_000));
+    let peer = failed_initial_peer(address, instant_now, chrono_now);
+
+    let re_added = MetaAddr::new_initial_peer(address)
+        .apply_to_meta_addr(peer, instant_now, chrono_now)
+        .expect("re-adding a failed initial peer is applied, even right after it failed");
+
+    assert!(!re_added.is_ready_for_connection_attempt(instant_now, chrono_now, &Mainnet));
+}
+
+/// Proof-of-concept for GHSA-63wg-wjjj-7cp8:
+/// IPv4-mapped misbehavior update panics at address-book invariant.
+///
+/// On dual-stack listeners, an inbound IPv4 peer arrives as `::ffff:A.B.C.D`.
+/// The handshake stores the canonical `A.B.C.D` form in the address book, but
+/// the mempool misbehavior path forwards the raw IPv4-mapped address. The
+/// `assert_eq!` in `apply_to_meta_addr` then panics, aborting the node.
+///
+/// This test MUST panic before the fix is applied.
+#[test]
+#[should_panic(expected = "unexpected addr mismatch")]
+fn ipv4_mapped_misbehavior_panics_without_fix() {
+    let _init_guard = zebra_test::init();
+
+    let instant_now = Instant::now();
+    let chrono_now = Utc::now();
+
+    // Simulate what the OS delivers on a dual-stack `[::]` listener for an
+    // incoming IPv4 connection: the kernel presents the address as IPv4-mapped IPv6.
+    let raw_addr = PeerSocketAddr::from(SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        8233,
+    ));
+    let canonical_addr = canonical_peer_addr(*raw_addr);
+
+    // Sanity: the raw and canonical forms must differ for this bug to fire.
+    assert_ne!(
+        raw_addr, canonical_addr,
+        "test setup: need an IPv4-mapped addr"
+    );
+
+    // Handshake succeeds → address book stores the canonical (IPv4) address.
+    let previous = MetaAddr::new_connected(
+        raw_addr,
+        &PeerServices::NODE_NETWORK,
+        true,
+        String::new(),
+        crate::protocol::external::types::Version(170_100),
+    )
+    .into_new_meta_addr(
+        instant_now,
+        chrono_now.try_into().expect("will succeed until 2038"),
+    );
+
+    assert_eq!(
+        previous.addr(),
+        canonical_addr,
+        "handshake must canonicalize"
+    );
+
+    // Mempool misbehavior path constructs the change with the raw IPv4-mapped
+    // address (as initialize.rs currently does), bypassing canonicalization.
+    let misbehavior_change = MetaAddrChange::UpdateMisbehavior {
+        addr: raw_addr, // ← the unfixed, raw address
+        score_increment: 100,
+        reason: "test misbehavior".to_string(),
+    };
+
+    // This call hits `assert_eq!(previous.addr, self.addr())` in apply_to_meta_addr
+    // and panics, aborting the node in production.
+    let _ = misbehavior_change.apply_to_meta_addr(previous, instant_now, chrono_now);
+}
+
+/// Regression test for GHSA-63wg-wjjj-7cp8:
+/// `MetaAddr::new_misbehavior` canonicalizes IPv4-mapped addresses.
+///
+/// After the fix, misbehavior updates for IPv4-mapped IPv6 peers must succeed
+/// and apply to the canonical IPv4 address stored by the handshake.
+#[test]
+fn new_misbehavior_canonicalizes_ipv4_mapped_addr() {
+    let _init_guard = zebra_test::init();
+
+    let instant_now = Instant::now();
+    let chrono_now = Utc::now();
+
+    let raw_addr = PeerSocketAddr::from(SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        8233,
+    ));
+    let canonical_addr = canonical_peer_addr(*raw_addr);
+
+    assert_ne!(raw_addr, canonical_addr);
+
+    // Handshake stores canonical IPv4 address.
+    let previous = MetaAddr::new_connected(
+        raw_addr,
+        &PeerServices::NODE_NETWORK,
+        true,
+        String::new(),
+        crate::protocol::external::types::Version(170_100),
+    )
+    .into_new_meta_addr(
+        instant_now,
+        chrono_now.try_into().expect("will succeed until 2038"),
+    );
+
+    assert_eq!(previous.addr(), canonical_addr);
+
+    // Fix: new_misbehavior canonicalizes the address.
+    let change = MetaAddr::new_misbehavior(raw_addr, 100, "test misbehavior");
+
+    assert_eq!(change.addr(), canonical_addr);
+    assert_eq!(change.misbehavior_reason(), Some("test misbehavior"));
+
+    let updated = change
+        .apply_to_meta_addr(previous, instant_now, chrono_now)
+        .expect("canonical misbehavior update should apply to existing peer");
+
+    assert_eq!(updated.addr(), canonical_addr);
+    assert_eq!(
+        change.misbehavior_score(),
+        100,
+        "canonicalization must preserve the misbehavior increment"
+    );
 }

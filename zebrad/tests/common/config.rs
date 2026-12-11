@@ -1,4 +1,4 @@
-//! `zebrad` config-specific shared code for the `zebrad` acceptance tests.
+//! `zebrad` config-specific shared code for the `zebrad` tests.
 //!
 //! # Warning
 //!
@@ -13,29 +13,36 @@ use std::{
 };
 
 use color_eyre::eyre::Result;
+use indexmap::IndexSet;
 use tempfile::TempDir;
 
-use zebra_chain::parameters::{Network, NetworkKind};
-use zebra_test::{command::TestChild, net::random_known_port};
+use zebra_chain::parameters::Network;
+use zebra_rpc::config::mining::MinerAddressType;
+use zebra_test::command::TestChild;
 use zebrad::{
-    components::{mempool, sync, tracing},
+    components::{mempool, sync, tracing, With},
     config::ZebradConfig,
 };
 
 use crate::common::cached_state::DATABASE_FORMAT_CHECK_INTERVAL;
 
 /// Returns a config with:
-/// - a Zcash listener on an unused port on IPv4 localhost, and
+/// - a Zcash listener on an unused port on IPv4 localhost,
+/// - no initial peers,
 /// - an ephemeral state,
 /// - the minimum syncer lookahead limit, and
 /// - shorter task intervals, to improve test coverage.
-pub fn default_test_config(net: &Network) -> Result<ZebradConfig> {
+///
+/// Tests that need live network peers must opt in with [`use_live_peers`].
+pub fn default_test_config(net: &Network) -> ZebradConfig {
     const TEST_DURATION: Duration = Duration::from_secs(30);
 
     let network = zebra_network::Config {
         network: net.clone(),
         // The OS automatically chooses an unused port.
-        listen_addr: "127.0.0.1:0".parse()?,
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        initial_mainnet_peers: IndexSet::new(),
+        initial_testnet_peers: IndexSet::new(),
         crawl_new_peer_interval: TEST_DURATION,
         ..zebra_network::Config::default()
     };
@@ -61,54 +68,44 @@ pub fn default_test_config(net: &Network) -> Result<ZebradConfig> {
     let mut state = zebra_state::Config::ephemeral();
     state.debug_validity_check_interval = Some(DATABASE_FORMAT_CHECK_INTERVAL);
 
-    // Provide a default miner address matched to the effective network so
-    // mining-related tests have a valid configuration. Environment variables
-    // like ZEBRA_MINING__MINER_ADDRESS will override this file value.
-    let mut mining = zebra_rpc::config::mining::Config::default();
-
-    // Determine the effective network kind: prefer environment override if present.
-    let effective_kind: NetworkKind = match env::var("ZEBRA_NETWORK__NETWORK").ok().as_deref() {
-        Some("Mainnet") => NetworkKind::Mainnet,
-        Some("Regtest") => NetworkKind::Regtest,
-        Some("Testnet") => NetworkKind::Testnet,
-        _ => net.kind(),
-    };
-
-    let default_miner_address = match effective_kind {
-        // Mainnet UA
-        NetworkKind::Mainnet => "u1cymdny2u2vllkx7t5jnelp0kde0dgnwu0jzmggzguxvxj6fe7gpuqehywejndlrjwgk9snr6g69azs8jfet78s9zy60uepx6tltk7ee57jlax49dezkhkgvjy2puuue6dvaevt53nah7t2cc2k4p0h0jxmlu9sx58m2xdm5f9sy2n89jdf8llflvtml2ll43e334avu2fwytuna404a",
-        // Regtest UA
-        NetworkKind::Regtest => "uregtest1a2yn922nnxyvnj4qmax07lkr7kmnyxq3rw0paa2kes87h2rapehrzgy8xrq665sg6aatmpgzkngwlumzr40e5y4vc40a809rsyqcwq25xfj5r2sxu774xdt6dj5xckjkv5ll0c2tv6qtsl60mpccwd6m95upy2da0rheqmkmxr7fv9z5uve0kpkmssxcuvzasewwns986yud6aact4y",
-        // Testnet UA
-        NetworkKind::Testnet => "utest1quxrs9munape90f833rnse9s02xwkvrh2yzlvm56rsg2lccpr3kwmprxw4zq6ukkv5ht6uvmzasf9pwwfhpfqct4ghmkp7zka6ufurnc9vkwvzt4jved8hld2cram6x75qxs0dgg3eq8gef8kttpw4eqjywnxpuns0fpfz072whje4xmld6ahy9dezsvzmugemn8lerr47lhcx3rzl6",
-    };
-
-    mining.miner_address = Some(
-        default_miner_address
-            .parse()
-            .expect("hard-coded address is valid"),
-    );
-
-    Ok(ZebradConfig {
+    ZebradConfig {
         network,
         state,
         sync,
         mempool,
         consensus,
         tracing,
-        mining,
         ..ZebradConfig::default()
-    })
+    }
+    .with(MinerAddressType::Transparent)
+}
+
+/// Configures `config` to connect to the default DNS seeders for its network.
+///
+/// Only use this in tests that sync from or connect to live network peers.
+pub fn use_live_peers(config: &mut ZebradConfig) {
+    let defaults = zebra_network::Config::default();
+    config.network.initial_mainnet_peers = defaults.initial_mainnet_peers;
+    config.network.initial_testnet_peers = defaults.initial_testnet_peers;
+}
+
+/// Returns the default DNS seeders for `network`.
+pub fn live_peers(network: &Network) -> IndexSet<String> {
+    zebra_network::Config {
+        network: network.clone(),
+        ..zebra_network::Config::default()
+    }
+    .initial_peer_hostnames()
 }
 
 pub fn persistent_test_config(network: &Network) -> Result<ZebradConfig> {
-    let mut config = default_test_config(network)?;
+    let mut config = default_test_config(network);
     config.state.ephemeral = false;
     Ok(config)
 }
 
 pub fn external_address_test_config(network: &Network) -> Result<ZebradConfig> {
-    let mut config = default_test_config(network)?;
+    let mut config = default_test_config(network);
     config.network.external_addr = Some("127.0.0.1:0".parse()?);
     Ok(config)
 }
@@ -129,18 +126,6 @@ pub fn configs_dir() -> PathBuf {
 pub fn config_file_full_path(config_file: PathBuf) -> PathBuf {
     let path = configs_dir().join(config_file);
     Path::new(&path).into()
-}
-
-/// Returns a `zebrad` config with a random known RPC port.
-///
-/// Set `parallel_cpu_threads` to true to auto-configure based on the number of CPU cores.
-pub fn random_known_rpc_port_config(
-    parallel_cpu_threads: bool,
-    network: &Network,
-) -> Result<ZebradConfig> {
-    // [Note on port conflict](#Note on port conflict)
-    let listen_port = random_known_port();
-    rpc_port_config(listen_port, parallel_cpu_threads, network)
 }
 
 /// Returns a `zebrad` config with an OS-assigned RPC port.
@@ -166,7 +151,7 @@ pub fn rpc_port_config(
 
     // Write a configuration that has the rpc listen_addr option set
     // TODO: split this config into another function?
-    let mut config = default_test_config(network)?;
+    let mut config = default_test_config(network);
     config.rpc.listen_addr = Some(zebra_rpc_listener);
     if parallel_cpu_threads {
         // Auto-configure to the number of CPU cores: most users configure this
@@ -180,14 +165,19 @@ pub fn rpc_port_config(
     Ok(config)
 }
 
-/// Reads Zebra's RPC server listen address from a testchild's logs
+/// Reads a server's bound listen address from a test child's logs.
 pub fn read_listen_addr_from_logs(
     child: &mut TestChild<TempDir>,
     expected_msg: &str,
 ) -> Result<SocketAddr> {
     let line = child.expect_stdout_line_matches(expected_msg)?;
-    let rpc_addr_position =
-        line.find(expected_msg).expect("already checked for match") + expected_msg.len();
-    let rpc_addr = line[rpc_addr_position..].trim().to_string();
-    Ok(rpc_addr.parse()?)
+    parse_listen_addr(&line, expected_msg)
+}
+
+/// Parses a bound listen address from a matching server startup log line.
+pub fn parse_listen_addr(line: &str, expected_msg: &str) -> Result<SocketAddr> {
+    let (_, address) = line
+        .split_once(expected_msg)
+        .ok_or_else(|| color_eyre::eyre::eyre!("missing {expected_msg:?} in {line:?}"))?;
+    Ok(address.trim().parse()?)
 }

@@ -11,14 +11,17 @@ see the [CI/CD Architecture documentation](https://github.com/ZcashFoundation/ze
 
 ## Integration Tests
 
-On every PR change, Zebra runs [these Docker tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/zfnd-ci-integration-tests-gcp.yml):
+On PRs labeled `run-stateful-tests` and on `main` pushes, Zebra runs [these end-to-end tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/tests-e2e.yml):
 
 - Zebra update syncs from a cached state Google Cloud tip image
 - lightwalletd full syncs from a cached state Google Cloud tip image
 - lightwalletd update syncs from a cached state Google Cloud tip image
-- lightwalletd integration with Zebra JSON-RPC and Light Wallet gRPC calls
+- lightwalletd sends transactions through Zebra JSON-RPC
 
 When a PR is merged to the `main` branch, we also run a Zebra full sync test from genesis.
+
+Every PR also runs the lightwalletd Light Wallet gRPC test on a generated Regtest state, in the Tests workflow.
+
 Some of our builds and tests are repeated on the `main` branch, due to:
 
 - GitHub's cache sharing rules,
@@ -30,28 +33,114 @@ which are shared by all tests. Tests prefer the latest image generated from the 
 But if a state from the same commit is not available, tests will use the latest image from
 any branch and commit, as long as the state version is the same.
 
+If no image exists for the current state version, tests use the newest image from the previous
+state version, when zebrad can upgrade it in place.
+
 Zebra also does [a smaller set of tests](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/tests-unit.yml) on tier 2 platforms using GitHub actions runners.
 
 ## Automated Merges
 
-We use [Mergify](https://dashboard.mergify.com/github/ZcashFoundation/repo/zebra/queues) to automatically merge most pull requests.
-To merge, a PR has to pass all required `main` branch protection checks, and be approved by a Zebra developer.
+We use [GitHub's merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+to merge pull requests. To merge, a PR has to pass all required `main` checks and have one
+approving review, as stated by the `PR Requirements` ruleset. A maintainer's PR can be approved
+by another maintainer or by Copilot code review. Every other PR needs a maintainer's approval.
 
-We try to use Mergify as much as we can, so all PRs get consistent checks.
+Once a PR is approved and green, a Zebra maintainer presses **Merge when ready**. This
+manual enrollment applies to Zebra-owned and fork PRs; authors do not need write access
+to the queue. The queue builds the PR on top of `main` plus every PR ahead of it,
+re-runs the required checks against that merged result, and merges it if they pass. A
+PR whose checks fail is dequeued, and the PRs behind it are rebuilt without it.
 
-Some PRs don't use Mergify:
+Because the queue tests the merged result, PRs do **not** have to be up to date with `main`
+before they are queued.
 
-- Mergify config updates
+Some PRs don't use the queue:
+
 - Admin merges, which happen when there are multiple failures on the `main` branch
-- Manual merges (these are allowed by our branch protection rules, but we almost always use Mergify)
+  (see `Admin: Manually Merging PRs` below)
+- PRs into the [`next` branch](next-branch.md), which run the same required checks
+  except `mergefreeze`, need no approval, and merge directly
 
-Merging with failing CI is usually disabled by our branch protection rules.
-See the `Admin: Manually Merging PRs` section below for manual merge instructions.
+### Holding a Pull Request Back
 
-We use workflow conditions to skip some checks on PRs, Mergify, or the `main` branch.
-For example, some workflow changes skip Rust code checks. When a workflow can skip a check, we need to create [a patch workflow](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks#handling-skipped-but-required-checks)
-with an empty job with the same name. This is a [known Actions issue](https://github.com/orgs/community/discussions/13690#discussioncomment-6653382).
-This lets the branch protection rules pass when the job is skipped. In Zebra, we name these workflows with the extension `.patch.yml`.
+Two independent hold checks, both required by the ruleset:
+
+- **`merge-policy`**: fails while a PR has the `do-not-merge` label. Remove the
+  label to release it. Label changes re-run only this small workflow.
+- **`mergefreeze`**: the [Merge Freeze](https://www.mergefreeze.com/) GitHub App
+  fails this status during a release window. Repository admins and members with
+  write access can freeze and unfreeze `main` in the Merge Freeze dashboard.
+
+The release PR passes a freeze through Merge Freeze's **Unblock 1 pull request**
+action; the `release` label controls Zebra's release checks but does not bypass a
+freeze. That action needs the project's freeze method to be _Push a status update to
+all PRs_, which is the method this installation uses.
+
+That method writes a status to every open pull request, one at a time, at roughly a
+second per pull request. A freeze or a thaw therefore takes a little while to reach
+them all, and is not stuck.
+
+`do-not-merge` also reaches a pull request that is already enrolled. A merge group
+carries no pull request metadata, so `merge-policy` reads the queued numbers back out
+of the group's branch name and checks their labels: labelling an enrolled pull request
+fails the group's check and the queue drops it.
+
+Merge Freeze does not work that way. It reports on both the source PR and the merge
+group, but if `mergefreeze` has already succeeded on a group, freezing afterwards does
+not revoke that result. For an immediate freeze, remove every active non-release entry
+from GitHub's queue after freezing. GitHub rebuilds them when maintainers enroll them
+again.
+
+The initial native queue settings are merge method `MERGE`, build concurrency `5`,
+`ALLGREEN`, a 180-minute check timeout, minimum and maximum pull requests to merge of
+`1`, and a two-minute minimum wait. The merge method is what gives each pull request
+its own merge commit. The merge limits only throttle how many already-validated
+entries merge at once; they do not group `merge_group` builds, so they are not
+Mergify's CI batching. Native FIFO and manual jump-to-top replace Mergify's automatic
+enrollment and high/low priority rules.
+
+| Queue behavior | GitHub merge queue policy |
+| --- | --- |
+| Enrollment | A Zebra maintainer selects **Merge when ready** on an approved PR |
+| Ordering | FIFO; a maintainer can manually jump an urgent PR to the top |
+| CI concurrency | Up to five cumulative merge-group builds |
+| Final merges | One merge commit per PR |
+| Single-PR hold | `merge-policy` check and `do-not-merge` label |
+| Release freeze | Merge Freeze `mergefreeze` status |
+| Failed queue check | The PR is removed and later groups are rebuilt |
+
+Unlike the previous Mergify queue, the native queue does not provide automatic
+enrollment, label-based high and low priority, CI batch construction and bisection,
+or Mergify's dashboard and queue statistics. The simpler policy is intentional.
+
+### Queue configuration
+
+The queue is repository configuration rather than anything in git, so it is changed in
+the `PR Requirements` ruleset, not in a pull request. It currently requires six status
+checks — `lint`, `unit-tests`, `test-crates`, `pr-gate-result`, `merge-policy` and
+`mergefreeze` — each pinned to the app that produces it, so nothing else can report a
+passing result in their name.
+
+The queue itself uses merge method `MERGE`, build concurrency `5`, `ALLGREEN`, minimum
+and maximum pull requests to merge of `1`, a two-minute minimum wait, and a
+**180-minute check response timeout**. That last one matters: the default is 60
+minutes and unit tests take up to 69, so at the default every entry that touches Rust
+would be dropped from the queue as assumed-failed while its checks were still running.
+
+Merge Freeze needs its `mergefreeze` status among the required checks, and
+`Require merge queue` selected, for the freeze to gate anything — see
+[their merge queue guide](https://docs.mergefreeze.com/github-merge-queue).
+
+Adding a required check that pull requests do not already produce blocks every open
+one until each is pushed to or rebased, so land the workflow first and require it
+afterwards.
+
+Each required status check is produced by exactly one workflow. A `changes` job uses [`dorny/paths-filter`](https://github.com/dorny/paths-filter) against [`.github/path-filters.yml`](https://github.com/ZcashFoundation/zebra/blob/main/.github/path-filters.yml) to gate worker jobs via `if:`; an aggregator job named after the workflow basename (`lint`, `unit-tests`, `test-crates`, ...) runs with `if: always()` and `re-actors/alls-green`, and is the sole producer of the required-check context. The aggregator job ID, the workflow file basename, and the ruleset context name are kept identical so `grep -r '<context>:' .github/workflows/` finds the producer in one hop.
+
+On `pull_request` and `merge_group` events, paths-filter v4 selects the event's base
+and head commits, so a queue entry costs what its changes cost rather than a full
+matrix. On `push` to `main` the filter step is skipped and every gated worker runs
+(the `|| 'true'` default on the `changes` job outputs makes this explicit).
 
 ### Branch Protection Rules
 
@@ -66,31 +155,31 @@ But the following jobs don't need branch protection rules:
 - Setup jobs that will fail another later job which always runs, for example: Google Cloud setup jobs.
   We have branch protection rules for build jobs, but we could remove them if we want.
 
-When a new job is added in a PR, use the `#devops` Slack channel to ask a GitHub admin to add a branch protection rule after it merges.
-Adding a new Zebra crate automatically adds a new job to build that crate by itself in [test-crates.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/test-crates.yml),
-so new crate PRs also need to add a branch protection rule.
+To add a new gated job to an existing required check, add it to the producing workflow, then add its job ID to the aggregator under both `needs:` and `allowed-skips:`. To add a brand-new required check:
 
-#### Admin: Changing Branch Protection Rules
+1. Add an entry to `.github/path-filters.yml` named after the workflow basename (use underscores in the filter key to avoid expression-syntax ambiguity).
+2. Build the workflow with a `changes` job that reads the filter, gated workers, and an aggregator job whose ID matches the workflow basename.
+3. Ask `#devops` to add the aggregator job ID to the GitHub ruleset.
+
+Adding a new Zebra crate automatically extends the `cargo hack --workspace` checks in [test-crates.yml](https://github.com/ZcashFoundation/zebra/blob/main/.github/workflows/test-crates.yml); no manual step is required.
+
+#### Admin: Changing the Ruleset
 
 [Zebra repository admins](https://github.com/orgs/ZcashFoundation/teams/zebra-admins) and
 [Zcash Foundation organisation owners](https://github.com/orgs/ZcashFoundation/people?query=role%3Aowner)
-can add or delete branch protection rules in the Zebra repository.
+can change the `PR Requirements` ruleset in the Zebra repository.
 
-To change branch protection rules:
+To change required checks:
 
 Any developer:
 
-0. Run a PR containing the new rule, so its name is available to autocomplete.
-1. If the job doesn't run on all PRs, add a patch job with the name of the job.
-   If the job calls a reusable workflow, the name is `Caller job / Reusable step`.
-   (The name of the job inside the reusable workflow is ignored.)
+1. Run a PR containing the new aggregator, so its job ID is available to autocomplete in the ruleset UI.
 
 Admin:
 
-1. Go to the [branch protection rule settings](https://github.com/ZcashFoundation/zebra/settings/branches)
-2. Click on `Edit` for the `main` branch
-3. Scroll down to the `Require status checks to pass before merging` section.
-   (This section must always be enabled. If it is disabled, all the rules get deleted.)
+1. Go to the [repository rules](https://github.com/ZcashFoundation/zebra/settings/rules).
+2. Open the `PR Requirements` ruleset.
+3. Edit **Require status checks to pass before merging**.
 
 To add jobs:
 
@@ -102,9 +191,7 @@ To remove jobs:
 1. Go to `Status checks that are required.`
 2. Find the job name, and click the cross on the right to remove it
 
-And finally:
-
-1. Click `Save changes`, using your security key if needed
+Finally, save the ruleset using your security key if needed.
 
 If you accidentally delete a lot of rules, and you can't remember what they were, ask a
 ZF organisation owner to send you a copy of the rules from the [audit log](https://github.com/organizations/ZcashFoundation/settings/audit-log).
@@ -115,26 +202,20 @@ Organisation owners can also monitor rule changes and other security settings us
 
 Admins can allow merges with failing CI, to fix CI when multiple issues are causing failures.
 
-Admin:
-
-1. Follow steps 2 and 3 above to open the `main` branch protection rule settings
-2. Scroll down to `Do not allow bypassing the above settings`
-3. Uncheck it
-4. Click `Save changes`
-5. Do the manual merge, and put an explanation on the PR
-6. Re-open the branch protection rule settings, and re-enable `Do not allow bypassing the above settings`
+Admin merges use the ruleset's documented bypass path. Put the reason on the PR and
+restore the normal ruleset enforcement immediately after repairing `main`.
 
 ### Pull Requests from Forked Repositories
 
 GitHub doesn't allow PRs from forked repositories to have access to our repository secret keys, even after we approve their CI.
 This means that Google Cloud CI fails on these PRs.
 
-Until we [fix this CI bug](https://github.com/ZcashFoundation/zebra/issues/4529), we can merge external PRs by:
+When a fork PR requires a secret-bearing GCP integration run, we can merge it by:
 
 1. Reviewing the code to make sure it won't give our secret keys to anyone
 2. Pushing a copy of the branch to the Zebra repository
 3. Opening a PR using that branch
-4. Closing the original PR with a note that it will be merged (closing duplicate PRs is required by Mergify)
+4. Closing the original PR with a note that it will be merged
 5. Asking another Zebra developer to approve the new PR
 
 ## Manual Testing Using Google Cloud
@@ -150,8 +231,10 @@ workflow automatically deletes test instances, instance templates, disks, and im
 
 If you want to keep instances, instance templates, disks, or images in Google Cloud, name them so they don't match the automated names:
 
-- deleted instances, instance templates and disks end in a commit hash, so use a name that doesn't end in `-[0-9a-f]{7,}`
-- deleted disks and images start with `zebrad-` or `lwd-`, so use a name starting with anything else
+- deleted instances and disks end in a commit hash, so use a name that doesn't end in `-[0-9a-f]{7,}`
+- deleted instance templates start with `zebrad-`, and deleted disks and images start with `zebrad-` or `lwd-`, so use a name starting with anything else
+
+A template that a managed instance group still uses is never deleted.
 
 Our production Google Cloud project doesn't have automated deletion.
 
@@ -193,7 +276,7 @@ But the specific failure is a few steps earlier:
 
 1. The earliest failure can also be in another job or pull request:
    - check the whole workflow run (use the "Summary" button on the top left of the job details, and zoom in)
-   - if Mergify failed with "The pull request embarked with main cannot be merged", look at the PR "Conversation" tab, and find the latest Mergify PR that tried to merge this PR. Then start again from step 1.
+   - if the merge queue dequeued the PR, the failure is on the merge group, not on the PR: open the queue entry from the PR timeline and read the `merge_group` run. A failure there that does not reproduce on the PR alone means the PR conflicts semantically with something ahead of it in the queue.
 
 2. If that doesn't help, try looking for the latest failure. In Rust tests, the "failure:" notice contains the failed test names.
 
@@ -290,9 +373,12 @@ Some errors happen due to network connection issues, high load, or other rare si
 
 If it looks like a failure might be temporary, try re-running all the jobs on the PR using one of these methods:
 
-1. `@mergifyio update`
+1. click on the failed job, and select "re-run all jobs". If the workflow hasn't finished, you might need to cancel it, and wait for it to finish.
 2. `@dependabot recreate` (for dependabot PRs only)
-3. click on the failed job, and select "re-run all jobs". If the workflow hasn't finished, you might need to cancel it, and wait for it to finish.
+
+A flaky required check costs more in the queue than on a PR: it fails the merge group, dequeues
+the PR, and rebuilds everything behind it. Queue the PR again after re-running it green. If the
+same test flakes repeatedly, quarantine it rather than re-queueing.
 
 Here are some of the rare and temporary errors that should be retried:
 

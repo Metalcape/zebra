@@ -1,0 +1,79 @@
+name: zcashd-compat Regtest
+
+# Runs the managed zcashd-compat Regtest integration suite.
+#
+# The test harness spawns a fresh zebrad and zcashd on randomised ports, so no
+# external infrastructure is required. The sidecar zcashd binary is the
+# SHA256-pinned build from zebrad/zcashd-compat-manifest.json.
+#
+# Pull requests touching zcashd-compat files run the fast smoke subset
+# (`make compat-test-smoke`); weekly scheduled runs and manual dispatches run
+# the full regtest suite (`make compat-test-regtest`).
+on:
+  pull_request:
+    branches: [main, next]
+    paths:
+      - zebrad/src/components/zcashd_compat.rs
+      - zebrad/src/components/zcashd_compat/**
+      - zebrad/tests/common/zcashd_compat.rs
+      - zebrad/tests/common/zcashd_compat/**
+      - zebrad/tests/integration/zcashd_compat.rs
+      - zebrad/zcashd-compat-manifest.json
+      - make/zcashd-compat.mk
+      - .config/nextest.toml
+      - .github/workflows/zcashd-compat-regtest.yml
+  workflow_dispatch:
+  schedule:
+    # Weekly, Monday 04:00 UTC.
+    - cron: "0 4 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_LIB_BACKTRACE: 1
+  RUST_LOG: info
+  COLORBT_SHOW_HIDDEN: 1
+
+jobs:
+  zcashd-compat-regtest:
+    name: zcashd-compat regtest suite
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          toolchain: 1.100.0
+          cache-key: zcashd-compat-regtest-1.100.0-ci-test
+          cache-on-failure: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-nextest
+
+      - uses: ./.github/actions/setup-zebra-build
+
+      - name: Fetch the pinned sidecar zcashd
+        run: make compat-zcashd-prepare
+
+      - name: Run zcashd-compat smoke suite
+        if: github.event_name == 'pull_request'
+        run: make compat-test-smoke TEST_ZCASHD_PATH="$PWD/target/zcashd-compat/extracted/bin/zcashd"
+
+      - name: Run zcashd-compat regtest suite
+        if: github.event_name != 'pull_request'
+        run: make compat-test-regtest TEST_ZCASHD_PATH="$PWD/target/zcashd-compat/extracted/bin/zcashd"

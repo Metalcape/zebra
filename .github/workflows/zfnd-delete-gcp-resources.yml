@@ -2,10 +2,10 @@
 #
 # 1. Deletes specific instances in GCP older than a defined number of days.
 # 2. Deletes instance templates older than a set number of days.
-# 3. Deletes older disks not currently in use, with certain ones prefixed by commit hashes or "zebrad-".
+# 3. Deletes older disks not currently in use: those whose name ends in a run id or a commit hash, and those prefixed with "zebrad-".
 # 4. Deletes cache images from GCP, retaining a specified number of the latest images for certain types like zebrad checkpoint cache, zebrad tip cache, and lightwalletd + zebrad tip cache.
 #
-# It uses the gcloud CLI for its operations and is scheduled to run daily at 0700 UTC.
+# It uses the gcloud CLI for its operations and is scheduled to run daily at 0700 UTC against the dev project.
 name: Delete GCP resources
 
 on:
@@ -19,6 +19,14 @@ env:
   # Delete all resources created before $DELETE_INSTANCE_DAYS days ago.
   # We keep this short to reduce CPU, RAM, and storage costs.
   DELETE_INSTANCE_DAYS: 3
+  # Instances labelled `long-test=true` get a longer retention instead: their jobs
+  # are allowed to run for up to 5 days (`is_long_test` grants a 7200-minute timeout
+  # in zfnd-deploy-integration-tests-gcp.yml), so the default threshold would delete
+  # a VM and its state disk mid-test, days into a sync. One day past the timeout - and
+  # because the cutoff is truncated to a date and the cron runs at 0700 UTC, the actual
+  # deletion lands 6 to 7 days after creation. So an instance the workflow failed to
+  # tear down survives three days longer than it would under the default tier.
+  DELETE_LONG_TEST_INSTANCE_DAYS: 6
   # Delete all other resources created before $DELETE_AGE_DAYS days ago.
   # We keep this short to reduce storage costs.
   DELETE_AGE_DAYS: 2
@@ -32,15 +40,12 @@ permissions:
 jobs:
   delete-resources:
     name: Delete old GCP resources
-    if: github.repository_owner == 'ZcashFoundation'
-    runs-on: ubuntu-latest
+    if: github.repository == 'ZcashFoundation/zebra'
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       id-token: write
-    strategy:
-      matrix:
-        environment: [dev, prod]
-    environment: ${{ matrix.environment }}
+    environment: dev
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
@@ -61,10 +66,9 @@ jobs:
       #
       # We only delete instances that end in 7 or more hex characters,
       # to avoid deleting managed instance groups and manually created instances.
-      #
-      # ${INSTANCE_AND_ZONE} expands to:
-      # <instance-name> --zone=<zone-name>
-      # so it can't be shell-quoted.
+      # The selector must keep matching run-id-suffixed integration test resources:
+      # rationale in the script below, contract asserted in
+      # zfnd-deploy-integration-tests-gcp.yml's `determine-environment` guard.
       - name: Delete old instances
         run: |
           ./.github/workflows/scripts/gcp-delete-old-instances.sh
@@ -74,12 +78,6 @@ jobs:
           ./.github/workflows/scripts/gcp-delete-old-templates.sh
 
       # Deletes all mainnet and testnet disks older than $DELETE_AGE_DAYS days.
-      #
-      # Disks that are attached to an instance template can't be deleted, so it is safe to try to delete all disks here.
-      #
-      # ${DISK_AND_LOCATION} expands to:
-      # <disk-name> --[zone|region]=<location-name>
-      # so it can't be shell-quoted.
       - name: Delete old disks
         run: |
           ./.github/workflows/scripts/gcp-delete-old-disks.sh
@@ -100,12 +98,12 @@ jobs:
 
   delete-resources-success:
     name: Delete GCP resources success
-    runs-on: ubuntu-latest
-    # Only run when the owner-specific cleanup jobs were eligible to execute
+    runs-on: ubuntu-26.04
+    # Only run when the repository-scoped cleanup jobs were eligible to execute
     if: >-
       ${{
         always() &&
-        github.repository_owner == 'ZcashFoundation'
+        github.repository == 'ZcashFoundation/zebra'
       }}
     needs:
       - delete-resources

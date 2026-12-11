@@ -12,7 +12,10 @@ use zebra_chain::{parameters::Network, serialization::DateTime32};
 use crate::{
     constants,
     peer::{address_is_valid_for_outbound_connections, PeerPreference},
-    protocol::{external::canonical_peer_addr, types::PeerServices},
+    protocol::{
+        external::{canonical_peer_addr, types::Version},
+        types::PeerServices,
+    },
 };
 
 use MetaAddrChange::*;
@@ -66,6 +69,17 @@ pub enum PeerAddrState {
     AttemptPending,
 }
 
+impl std::fmt::Display for PeerAddrState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Responded => write!(f, "connected"),
+            NeverAttemptedGossiped => write!(f, "never_connected"),
+            Failed => write!(f, "failed"),
+            AttemptPending => write!(f, "connecting"),
+        }
+    }
+}
+
 impl PeerAddrState {
     /// Return true if this state is a "never attempted" state.
     pub fn is_never_attempted(&self) -> bool {
@@ -112,9 +126,9 @@ impl Ord for PeerAddrState {
     /// `PeerAddrState`s are sorted in approximate reconnection attempt
     /// order, ignoring liveness.
     ///
-    /// See [`CandidateSet`] and [`MetaAddr::cmp`] for more details.
+    /// See [`candidate_set`] and [`MetaAddr::cmp`] for more details.
     ///
-    /// [`CandidateSet`]: super::peer_set::CandidateSet
+    /// [`candidate_set`]: super::peer_set::candidate_set
     fn cmp(&self, other: &Self) -> Ordering {
         use Ordering::*;
         match (self, other) {
@@ -146,7 +160,7 @@ impl PartialOrd for PeerAddrState {
 /// This struct can be created from `addr` or `addrv2` messages.
 ///
 /// [Bitcoin reference](https://en.bitcoin.it/wiki/Protocol_documentation#Network_address)
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Arbitrary))]
 pub struct MetaAddr {
     /// The peer's canonical socket address.
@@ -210,10 +224,6 @@ pub struct MetaAddr {
     /// See the [`MetaAddr::last_failure`] method for details.
     last_failure: Option<Instant>,
 
-    /// The misbehavior score for this peer.
-    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(value = 0))]
-    misbehavior_score: u32,
-
     /// The outcome of our most recent communication attempt with this peer.
     //
     // TODO: move the time and services fields into PeerAddrState?
@@ -223,10 +233,16 @@ pub struct MetaAddr {
     /// Whether this peer address was added to the address book
     /// when the peer made an inbound connection.
     is_inbound: bool,
+
+    /// The user agent string reported by the peer during handshake, if available.
+    user_agent: Option<String>,
+
+    /// The protocol version negotiated with the peer during handshake, if available.
+    negotiated_version: Option<Version>,
 }
 
 /// A change to an existing `MetaAddr`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Arbitrary))]
 pub enum MetaAddrChange {
     // TODO:
@@ -280,6 +296,8 @@ pub enum MetaAddrChange {
         addr: PeerSocketAddr,
         services: PeerServices,
         is_inbound: bool,
+        user_agent: String,
+        negotiated_version: Version,
     },
 
     /// Updates an existing `MetaAddr` when we send a ping to a peer.
@@ -312,12 +330,24 @@ pub enum MetaAddrChange {
         services: Option<PeerServices>,
     },
 
-    /// Updates an existing `MetaAddr` when a peer misbehaves such as by advertising
+    /// Temporarily suppresses an outbound dial target after a nonce-reuse error.
+    /// See [`crate::constants::SELF_CONNECTION_SUPPRESSION_DURATION`].
+    UpdateSelfConnection {
+        #[cfg_attr(
+            any(test, feature = "proptest-impl"),
+            proptest(strategy = "canonical_peer_addr_strategy()")
+        )]
+        addr: PeerSocketAddr,
+    },
+
+    /// Bans a peer's group when it misbehaves, such as by advertising
     /// semantically invalid blocks or transactions.
     #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
     UpdateMisbehavior {
         addr: PeerSocketAddr,
         score_increment: u32,
+        /// Why the peer was scored, logged if this change bans the peer's group.
+        reason: String,
     },
 }
 
@@ -347,8 +377,9 @@ impl MetaAddr {
             last_attempt: None,
             last_failure: None,
             last_connection_state: NeverAttemptedGossiped,
-            misbehavior_score: 0,
             is_inbound: false,
+            user_agent: None,
+            negotiated_version: None,
         }
     }
 
@@ -385,11 +416,15 @@ impl MetaAddr {
         addr: PeerSocketAddr,
         services: &PeerServices,
         is_inbound: bool,
+        user_agent: String,
+        negotiated_version: Version,
     ) -> MetaAddrChange {
         UpdateConnected {
             addr: canonical_peer_addr(*addr),
             services: *services,
             is_inbound,
+            user_agent,
+            negotiated_version,
         }
     }
 
@@ -442,6 +477,31 @@ impl MetaAddr {
         UpdateFailed {
             addr: canonical_peer_addr(*addr),
             services: services.into(),
+        }
+    }
+
+    /// Returns a [`MetaAddrChange::UpdateMisbehavior`] for a peer that has misbehaved.
+    ///
+    /// Canonicalizes the address to match the form stored by a successful handshake
+    /// (`new_connected`). On Linux dual-stack sockets, inbound IPv4 connections
+    /// arrive as IPv4-mapped IPv6 addresses (`::ffff:A.B.C.D`); without
+    /// canonicalization, `apply_to_meta_addr` panics on the addr invariant.
+    pub fn new_misbehavior(
+        addr: PeerSocketAddr,
+        score_increment: u32,
+        reason: impl Into<String>,
+    ) -> MetaAddrChange {
+        UpdateMisbehavior {
+            addr: canonical_peer_addr(*addr),
+            score_increment,
+            reason: reason.into(),
+        }
+    }
+
+    /// Returns a self-connection update for the outbound address that was dialed.
+    pub fn new_self_connection(addr: PeerSocketAddr) -> MetaAddrChange {
+        UpdateSelfConnection {
+            addr: canonical_peer_addr(*addr),
         }
     }
 
@@ -695,22 +755,37 @@ impl MetaAddr {
         }
     }
 
-    /// Returns a score of misbehavior encountered in a peer at this address.
-    pub fn misbehavior(&self) -> u32 {
-        self.misbehavior_score
+    /// Returns the services advertised by the peer, if available.
+    pub fn services(&self) -> Option<PeerServices> {
+        self.services
+    }
+
+    /// Returns the last known connection state for this peer.
+    pub fn last_connection_state(&self) -> PeerAddrState {
+        self.last_connection_state
+    }
+
+    /// Returns the user agent string reported by this peer, if available.
+    pub fn user_agent(&self) -> Option<&str> {
+        self.user_agent.as_deref()
+    }
+
+    /// Returns the negotiated protocol version for this peer, if available.
+    pub fn negotiated_version(&self) -> Option<Version> {
+        self.negotiated_version
     }
 
     /// Return a sanitized version of this `MetaAddr`, for sending to a remote peer.
     ///
-    /// Returns `None` if this `MetaAddr` should not be sent to remote peers.
+    /// Returns `None` if services are unknown or this `MetaAddr` should not be sent to remote peers.
     #[allow(clippy::unwrap_in_result)]
     pub fn sanitize(&self, network: &Network) -> Option<MetaAddr> {
-        if !self.last_known_info_is_valid_for_outbound(network) {
+        if self.services.is_none() || !self.last_known_info_is_valid_for_outbound(network) {
             return None;
         }
 
-        // Avoid responding to GetAddr requests with addresses of misbehaving peers.
-        if self.misbehavior_score != 0 || self.is_inbound {
+        // Inbound addresses are ephemeral remote ports, not listener ports.
+        if self.is_inbound {
             return None;
         }
 
@@ -725,10 +800,7 @@ impl MetaAddr {
 
         Some(MetaAddr {
             addr: canonical_peer_addr(self.addr),
-            // initial peers are sanitized assuming they are `NODE_NETWORK`
-            // TODO: split untrusted and direct services
-            //       consider sanitizing untrusted services to NODE_NETWORK (#2324)
-            services: self.services.or(Some(PeerServices::NODE_NETWORK)),
+            services: self.services,
             // only put the last seen time in the untrusted field,
             // this matches deserialization, and avoids leaking internal state
             untrusted_last_seen: Some(last_seen),
@@ -739,8 +811,9 @@ impl MetaAddr {
             last_attempt: None,
             last_failure: None,
             last_connection_state: NeverAttemptedGossiped,
-            misbehavior_score: 0,
             is_inbound: false,
+            user_agent: None,
+            negotiated_version: None,
         })
     }
 }
@@ -767,6 +840,7 @@ impl MetaAddrChange {
             | UpdatePingSent { addr, .. }
             | UpdateResponded { addr, .. }
             | UpdateFailed { addr, .. }
+            | UpdateSelfConnection { addr, .. }
             | UpdateMisbehavior { addr, .. } => *addr,
         }
     }
@@ -785,6 +859,7 @@ impl MetaAddrChange {
             | UpdatePingSent { addr, .. }
             | UpdateResponded { addr, .. }
             | UpdateFailed { addr, .. }
+            | UpdateSelfConnection { addr, .. }
             | UpdateMisbehavior { addr, .. } => *addr = new_addr,
         }
     }
@@ -804,6 +879,7 @@ impl MetaAddrChange {
             UpdatePingSent { .. } => None,
             UpdateResponded { .. } => None,
             UpdateFailed { services, .. } => *services,
+            UpdateSelfConnection { .. } => None,
             UpdateMisbehavior { .. } => None,
         }
     }
@@ -823,6 +899,7 @@ impl MetaAddrChange {
             | UpdatePingSent { .. }
             | UpdateResponded { .. }
             | UpdateFailed { .. }
+            | UpdateSelfConnection { .. }
             | UpdateMisbehavior { .. } => None,
         }
     }
@@ -858,6 +935,7 @@ impl MetaAddrChange {
             | UpdatePingSent { .. }
             | UpdateResponded { .. }
             | UpdateFailed { .. }
+            | UpdateSelfConnection { .. }
             | UpdateMisbehavior { .. } => None,
         }
     }
@@ -872,7 +950,7 @@ impl MetaAddrChange {
             // - the peer will appear to be live for longer, delaying future
             //   reconnection attempts.
             UpdateConnected { .. } | UpdateResponded { .. } => Some(now),
-            UpdateFailed { .. } | UpdateMisbehavior { .. } => None,
+            UpdateFailed { .. } | UpdateSelfConnection { .. } | UpdateMisbehavior { .. } => None,
             UpdatePingSent { .. } => None,
         }
     }
@@ -910,7 +988,8 @@ impl MetaAddrChange {
             | UpdateAttempt { .. }
             | UpdateConnected { .. }
             | UpdatePingSent { .. }
-            | UpdateResponded { .. } => None,
+            | UpdateResponded { .. }
+            | UpdateSelfConnection { .. } => None,
             // If there is a large delay applying this change, then:
             // - the peer might stay in the `AttemptPending` or `Responded`
             //   states for longer, and
@@ -934,12 +1013,14 @@ impl MetaAddrChange {
             | UpdatePingSent { .. }
             | UpdateResponded { .. }
             | UpdateMisbehavior { .. } => Responded,
-            UpdateFailed { .. } => Failed,
+            UpdateFailed { .. } | UpdateSelfConnection { .. } => Failed,
         }
     }
 
     /// Returns the corresponding `MetaAddr` for this change.
     pub fn into_new_meta_addr(self, instant_now: Instant, local_now: DateTime32) -> MetaAddr {
+        let user_agent = self.user_agent();
+        let negotiated_version = self.negotiated_version();
         MetaAddr {
             addr: self.addr(),
             services: self.untrusted_services(),
@@ -950,12 +1031,14 @@ impl MetaAddrChange {
             last_attempt: self.last_attempt(instant_now),
             last_failure: self.last_failure(instant_now),
             last_connection_state: self.peer_addr_state(),
-            misbehavior_score: self.misbehavior_score(),
             is_inbound: self.is_inbound(),
+            user_agent,
+            negotiated_version,
         }
     }
 
-    /// Returns the misbehavior score increment for the current change.
+    /// Returns the misbehavior score for the current change, or `0` if it is not
+    /// an [`MetaAddrChange::UpdateMisbehavior`] change.
     pub fn misbehavior_score(&self) -> u32 {
         match self {
             MetaAddrChange::UpdateMisbehavior {
@@ -965,12 +1048,42 @@ impl MetaAddrChange {
         }
     }
 
+    /// Returns the reason the peer was scored, or `None` if this is not an
+    /// [`MetaAddrChange::UpdateMisbehavior`] change.
+    pub fn misbehavior_reason(&self) -> Option<&str> {
+        match self {
+            MetaAddrChange::UpdateMisbehavior { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Returns whether this change was created for a new inbound connection.
     pub fn is_inbound(&self) -> bool {
         if let MetaAddrChange::UpdateConnected { is_inbound, .. } = self {
             *is_inbound
         } else {
             false
+        }
+    }
+
+    /// Returns the user agent from this change, if available.
+    pub fn user_agent(&self) -> Option<String> {
+        if let MetaAddrChange::UpdateConnected { user_agent, .. } = self {
+            Some(user_agent.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the negotiated protocol version from this change, if available.
+    pub fn negotiated_version(&self) -> Option<Version> {
+        if let MetaAddrChange::UpdateConnected {
+            negotiated_version, ..
+        } = self
+        {
+            Some(*negotiated_version)
+        } else {
+            None
         }
     }
 
@@ -995,8 +1108,9 @@ impl MetaAddrChange {
             last_attempt: None,
             last_failure: None,
             last_connection_state: self.peer_addr_state(),
-            misbehavior_score: self.misbehavior_score(),
             is_inbound: self.is_inbound(),
+            user_agent: None,
+            negotiated_version: None,
         }
     }
 
@@ -1011,11 +1125,16 @@ impl MetaAddrChange {
         instant_now: Instant,
         chrono_now: chrono::DateTime<Utc>,
     ) -> Option<MetaAddr> {
+        // This change removes an entry at the address-book level; it never creates one.
+        if matches!(self, UpdateSelfConnection { .. }) {
+            return None;
+        }
+
         let local_now: DateTime32 = chrono_now.try_into().expect("will succeed until 2038");
 
         let Some(previous) = previous.into() else {
             // no previous: create a new entry
-            return Some(self.into_new_meta_addr(instant_now, local_now));
+            return Some(self.clone().into_new_meta_addr(instant_now, local_now));
         };
 
         assert_eq!(previous.addr, self.addr(), "unexpected addr mismatch");
@@ -1060,9 +1179,24 @@ impl MetaAddrChange {
         let change_to_never_attempted = self.peer_addr_state().is_never_attempted();
         let is_misbehavior_update = self.misbehavior_score() != 0;
 
+        // Re-adding a failed initial peer makes it eligible for another connection attempt.
+        // Otherwise, a failed initial peer with no last seen time is never attempted again.
+        //
+        // # Security
+        //
+        // Initial peers come from the config, the DNS seeders, or the disk cache, never
+        // from remote peers. The previous attempt and failure times are kept, so the peer
+        // still waits for the reconnection delay.
+        let is_initial_peer_retry =
+            matches!(self, NewInitial { .. }) && previous.last_connection_state == Failed;
+
         // Invalid changes
 
-        if change_to_never_attempted && previous_has_been_attempted && !is_misbehavior_update {
+        if change_to_never_attempted
+            && previous_has_been_attempted
+            && !is_misbehavior_update
+            && !is_initial_peer_retry
+        {
             // Existing entry has been attempted, change is NeverAttempted
             // - ignore the change
             //
@@ -1083,7 +1217,11 @@ impl MetaAddrChange {
             return None;
         }
 
-        if change_is_concurrent && !connection_has_more_progress && !is_misbehavior_update {
+        if change_is_concurrent
+            && !connection_has_more_progress
+            && !is_misbehavior_update
+            && !is_initial_peer_retry
+        {
             // Change is close together in time, and it would revert the connection to an earlier
             // state.
             //
@@ -1144,18 +1282,21 @@ impl MetaAddrChange {
                 untrusted_last_seen: previous
                     .untrusted_last_seen
                     .or_else(|| self.untrusted_last_seen(local_now)),
-                // The peer has not been attempted, so these fields must be None
-                last_response: None,
-                rtt: None,
-                ping_sent_at: None,
-                last_attempt: None,
-                last_failure: None,
+                // These fields are None, unless a failed initial peer was re-added.
+                // Keeping them makes the re-added peer wait for the reconnection delay.
+                last_response: previous.last_response,
+                rtt: previous.rtt,
+                ping_sent_at: previous.ping_sent_at,
+                last_attempt: previous.last_attempt,
+                last_failure: previous.last_failure,
                 last_connection_state: self.peer_addr_state(),
-                misbehavior_score: previous.misbehavior_score + self.misbehavior_score(),
                 is_inbound: previous.is_inbound || self.is_inbound(),
+                user_agent: previous.user_agent,
+                negotiated_version: previous.negotiated_version,
             })
         } else {
             // Existing entry and change are both Attempt, Responded, Failed,
+            // or the change re-adds a failed initial peer,
             // and the change is later, either in time or in connection progress
             // (this is checked above and returns None early):
             // - update the fields from the change
@@ -1177,8 +1318,9 @@ impl MetaAddrChange {
                 last_failure: self.last_failure(instant_now).or(previous.last_failure),
                 // Replace the state with the updated state.
                 last_connection_state: self.peer_addr_state(),
-                misbehavior_score: previous.misbehavior_score + self.misbehavior_score(),
                 is_inbound: previous.is_inbound || self.is_inbound(),
+                user_agent: self.user_agent().or(previous.user_agent),
+                negotiated_version: self.negotiated_version().or(previous.negotiated_version),
             })
         }
     }
@@ -1191,9 +1333,9 @@ impl Ord for MetaAddr {
     /// But this order should not be used for reconnection attempts: use
     /// [`reconnection_peers`] instead.
     ///
-    /// See [`CandidateSet`] for more details.
+    /// See [`candidate_set`] for more details.
     ///
-    /// [`CandidateSet`]: super::peer_set::CandidateSet
+    /// [`candidate_set`]: super::peer_set::candidate_set
     /// [`reconnection_peers`]: crate::AddressBook::reconnection_peers
     fn cmp(&self, other: &Self) -> Ordering {
         use std::net::IpAddr::{V4, V6};

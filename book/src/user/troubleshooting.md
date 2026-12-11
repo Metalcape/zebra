@@ -20,9 +20,10 @@ There are a few bugs in Zebra that we're still working on fixing:
 
 ## Network Issues
 
-Some of Zebra's tests download Zcash blocks, so they might be unreliable
-depending on your network connection. You can set `SKIP_NETWORK_TESTS=1`
-to skip the network tests.
+Zebra's default tests only need localhost networking. Tests that download Zcash
+blocks or connect to public peers are in the `live::` and `e2e::` tiers, which `cargo nextest run`
+doesn't run by default. If your machine has no IPv6 interfaces, set
+`SKIP_IPV6_TESTS=1` to skip the IPv6 tests.
 
 ## Issues with Tests on macOS
 
@@ -51,12 +52,12 @@ Make sure you're using a release build on your native architecture.
 ### Syncer Lookahead Limit
 
 If your connection is slow, try
-[downloading fewer blocks at a time](https://docs.rs/zebrad/latest/zebrad/components/sync/struct.Config.html#structfield.lookahead_limit):
+[downloading fewer blocks at a time](https://docs.rs/zebrad/latest/zebrad/components/sync/struct.Config.html#structfield.checkpoint_verify_concurrency_limit):
 
 ```toml
 [sync]
-lookahead_limit = 1000
-max_concurrent_block_requests = 25
+checkpoint_verify_concurrency_limit = 1000
+download_concurrency_limit = 25
 ```
 
 ### Peer Set Size

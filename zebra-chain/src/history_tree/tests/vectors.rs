@@ -8,8 +8,8 @@ use crate::{
     },
     history_tree::NonEmptyHistoryTree,
     orchard,
-    parameters::{Network, NetworkUpgrade},
-    primitives::zcash_history::Entry,
+    parameters::{test_networks, Network, NetworkUpgrade},
+    primitives::zcash_history::{BlockCommitmentTreeRoots, Entry},
     sapling,
     serialization::ZcashDeserializeInto,
 };
@@ -25,7 +25,7 @@ use eyre::Result;
 /// higher level API.
 #[test]
 fn push_and_prune() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         push_and_prune_for_network_upgrade(network.clone(), NetworkUpgrade::Heartwood)?;
         push_and_prune_for_network_upgrade(network.clone(), NetworkUpgrade::Canopy)?;
         push_and_prune_for_network_upgrade(network, NetworkUpgrade::Nu5)?;
@@ -75,8 +75,11 @@ fn push_and_prune_for_network_upgrade(
     let mut tree = NonEmptyHistoryTree::from_block(
         &network,
         first_block,
-        &first_sapling_root,
-        &first_orchard_root.unwrap_or_default(),
+        BlockCommitmentTreeRoots {
+            sapling: &first_sapling_root,
+            orchard: &first_orchard_root.unwrap_or_default(),
+            ironwood: &Default::default(),
+        },
     )?;
 
     assert_eq!(tree.size(), 1);
@@ -133,8 +136,11 @@ fn push_and_prune_for_network_upgrade(
     let entries = tree
         .push(
             second_block,
-            &second_sapling_root,
-            &second_orchard_root.unwrap_or_default(),
+            BlockCommitmentTreeRoots {
+                sapling: &second_sapling_root,
+                orchard: &second_orchard_root.unwrap_or_default(),
+                ironwood: &Default::default(),
+            },
         )
         .unwrap();
 
@@ -155,7 +161,7 @@ fn push_and_prune_for_network_upgrade(
 fn upgrade() -> Result<()> {
     // The history tree only exists Hearwood-onward, and the only upgrade for which
     // we have vectors since then is Canopy. Therefore, only test the Heartwood->Canopy upgrade.
-    for network in Network::iter() {
+    for network in test_networks::public() {
         upgrade_for_network_upgrade(network, NetworkUpgrade::Canopy)?;
     }
     Ok(())
@@ -183,8 +189,11 @@ fn upgrade_for_network_upgrade(network: Network, network_upgrade: NetworkUpgrade
     let mut tree = NonEmptyHistoryTree::from_block(
         &network,
         block_prev,
-        &sapling_root_prev,
-        &Default::default(),
+        BlockCommitmentTreeRoots {
+            sapling: &sapling_root_prev,
+            orchard: &Default::default(),
+            ironwood: &Default::default(),
+        },
     )?;
 
     assert_eq!(tree.size(), 1);
@@ -209,8 +218,11 @@ fn upgrade_for_network_upgrade(network: Network, network_upgrade: NetworkUpgrade
     )?;
     tree.push(
         activation_block,
-        &activation_sapling_root,
-        &Default::default(),
+        BlockCommitmentTreeRoots {
+            sapling: &activation_sapling_root,
+            orchard: &Default::default(),
+            ironwood: &Default::default(),
+        },
     )
     .unwrap();
 
@@ -241,7 +253,10 @@ fn tree_from_cache_for_network_upgrade(
 
     let height = network_upgrade.activation_height(&network).unwrap().0;
 
-    let history_nodes = network.mainnet_history_nodes(network_upgrade).unwrap().clone();
+    let history_nodes = network
+        .mainnet_history_nodes(network_upgrade)
+        .unwrap()
+        .clone();
     let n_nodes = history_nodes.len();
 
     // We use 6 blocks to build a tree with 10 nodes
@@ -272,13 +287,16 @@ fn tree_from_cache_for_network_upgrade(
     let mut tree_from_blocks = NonEmptyHistoryTree::from_block(
         &network,
         first_block,
-        &first_sapling_root,
-        &first_orchard_root.unwrap_or_default(),
+        BlockCommitmentTreeRoots {
+            sapling: &first_sapling_root,
+            orchard: &first_orchard_root.unwrap_or_default(),
+            ironwood: &Default::default(),
+        },
     )?;
 
     // Build a tree from blocks
     let mut entries = Vec::new();
-    for i in 1..n_blocks as u32 {
+    for i in 1..n_blocks {
         let next_block = Arc::new(
             blocks
                 .get(&(height + i))
@@ -306,14 +324,24 @@ fn tree_from_cache_for_network_upgrade(
         };
 
         let mut new_entries = tree_from_blocks
-            .push(next_block, &sapling_root, &orchard_root.unwrap_or_default())
+            .push(
+                next_block,
+                BlockCommitmentTreeRoots {
+                    sapling: &sapling_root,
+                    orchard: &orchard_root.unwrap_or_default(),
+                    ironwood: &Default::default(),
+                },
+            )
             .unwrap();
         entries.append(&mut new_entries);
     }
 
     // The returned entries should match the history node vector
     for (expected, returned) in history_nodes[1..].iter().zip(entries) {
-        assert_eq!(*expected, returned.inner());
+        assert_eq!(
+            Entry::from_raw_bytes_padded(expected).inner(),
+            returned.inner()
+        );
     }
 
     // Build a tree from nodes

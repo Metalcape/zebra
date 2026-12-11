@@ -1,5 +1,6 @@
 use crate::{
     block::Commitment::{self, ChainHistoryActivationReserved},
+    parameters::test_networks,
     serialization::ZcashDeserializeInto,
 };
 
@@ -11,7 +12,7 @@ use eyre::Result;
 /// and its next block.
 #[test]
 fn tree() -> Result<()> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         tree_for_network_upgrade(&network, NetworkUpgrade::Heartwood)?;
         tree_for_network_upgrade(&network, NetworkUpgrade::Canopy)?;
     }
@@ -44,8 +45,15 @@ fn tree_for_network_upgrade(network: &Network, network_upgrade: NetworkUpgrade) 
     // Build initial MMR tree with only Block 0
     let sapling_root0 =
         sapling::tree::Root::try_from(**sapling_roots.get(&height).expect("test vector exists"))?;
-    let (mut tree, _) =
-        Tree::<V1>::new_from_block(network, block0, &sapling_root0, &Default::default())?;
+    let (mut tree, _) = Tree::<V1>::new_from_block(
+        network,
+        block0,
+        BlockCommitmentTreeRoots {
+            sapling: &sapling_root0,
+            orchard: &Default::default(),
+            ironwood: &Default::default(),
+        },
+    )?;
 
     // Compute root hash of the MMR tree, which will be included in the next block
     let hash0 = tree.hash();
@@ -70,7 +78,14 @@ fn tree_for_network_upgrade(network: &Network, network_upgrade: NetworkUpgrade) 
             .expect("test vector exists"),
     )?;
     let append = tree
-        .append_leaf(block1, &sapling_root1, &Default::default())
+        .append_leaf(
+            block1,
+            BlockCommitmentTreeRoots {
+                sapling: &sapling_root1,
+                orchard: &Default::default(),
+                ironwood: &Default::default(),
+            },
+        )
         .unwrap();
 
     // Tree how has 3 nodes: two leaves for each block, and one parent node
@@ -83,7 +98,7 @@ fn tree_for_network_upgrade(network: &Network, network_upgrade: NetworkUpgrade) 
 }
 
 /// Test the conversion of history nodes to and from the byte representation.
-/// 
+///
 /// This only applies to the inner [`zcash_history::NodeData`] and does not include
 /// the [`zcash_history::EntryLink`] because they are contextual to the lower level
 /// tree API and are not used outside of it.
@@ -97,8 +112,14 @@ fn entry_round_trip() -> Result<()> {
     Ok(())
 }
 
-fn entry_round_trip_for_network_upgrade<V: zcash_history::Version + ExtractNodeData>(network: &Network, network_upgrade: NetworkUpgrade) -> Result<()> {
-    let history_nodes = network.mainnet_history_nodes(network_upgrade).unwrap().clone();
+fn entry_round_trip_for_network_upgrade<V: zcash_history::Version + ExtractNodeData>(
+    network: &Network,
+    network_upgrade: NetworkUpgrade,
+) -> Result<()> {
+    let history_nodes = network
+        .mainnet_history_nodes(network_upgrade)
+        .unwrap()
+        .clone();
     let entry = Entry::from(&Vec::from(*history_nodes.first().unwrap()));
     let node_data = V::node_data_from_entry(network, network_upgrade, &entry);
     let entry_object = zcash_history::Entry::<V>::new_leaf(node_data);

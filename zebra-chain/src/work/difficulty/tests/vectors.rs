@@ -2,7 +2,10 @@ use color_eyre::eyre::eyre;
 use color_eyre::eyre::Report;
 
 use crate::serialization::ZcashDeserialize;
-use crate::{block::Block, parameters::NetworkUpgrade};
+use crate::{
+    block::Block,
+    parameters::{test_networks, NetworkUpgrade},
+};
 
 use super::super::*;
 
@@ -263,7 +266,7 @@ fn compact_bitcoin_test_vectors() {
 /// Test blocks using CompactDifficulty.
 #[test]
 fn block_difficulty() -> Result<(), Report> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         block_difficulty_for_network(network)?;
     }
 
@@ -350,7 +353,7 @@ fn block_difficulty_for_network(network: Network) -> Result<(), Report> {
 /// Test that the genesis block threshold is PowLimit
 #[test]
 fn genesis_block_difficulty() -> Result<(), Report> {
-    for network in Network::iter() {
+    for network in test_networks::public() {
         genesis_block_difficulty_for_network(network)?;
     }
 
@@ -401,9 +404,18 @@ fn testnet_minimum_difficulty() -> Result<(), Report> {
         block::Height(903_800),
         block::Height(903_801),
         block::Height(1_028_500),
+        // blocks added as history node test vectors
+        block::Height(903_802),
+        block::Height(903_803),
+        block::Height(903_804),
+        block::Height(903_805),
+        block::Height(903_807),
+        block::Height(903_808),
+        block::Height(903_809),
+        block::Height(1_842_421),
     ];
 
-    for (&height, _block) in zebra_test::vectors::TESTNET_BLOCKS.iter() {
+    for &height in zebra_test::vectors::TESTNET_BLOCKS.keys() {
         let height = block::Height(height);
 
         /// SPANDOC: Do minimum difficulty checks for testnet block {?height}

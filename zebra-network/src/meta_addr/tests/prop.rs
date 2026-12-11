@@ -1,6 +1,6 @@
 //! Randomised property tests for MetaAddr and MetaAddrChange.
 
-use std::{collections::HashMap, env, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, env, net::SocketAddr, str::FromStr, time::Duration};
 
 use chrono::Utc;
 use proptest::{collection::vec, prelude::*};
@@ -10,6 +10,7 @@ use tracing::Span;
 use zebra_chain::{parameters::Network::*, serialization::DateTime32};
 
 use crate::{
+    address_book_updater::{AddressBookUpdater, MIN_CHANNEL_SIZE},
     constants::{
         DEFAULT_MAX_CONNS_PER_IP, MAX_ADDRS_IN_ADDRESS_BOOK, MAX_RECENT_PEER_AGE,
         MIN_PEER_RECONNECTION_DELAY,
@@ -19,7 +20,7 @@ use crate::{
         MetaAddr, MetaAddrChange,
         PeerAddrState::*,
     },
-    peer_set::candidate_set::CandidateSet,
+    peer_set::candidate_set::{crawler_services, next_reconnect_peer},
     protocol::{external::canonical_peer_addr, types::PeerServices},
     AddressBook, PeerSocketAddr,
 };
@@ -48,7 +49,6 @@ proptest! {
             // also check the address, port, and services individually
             prop_assert!(!sanitized.addr.ip().is_unspecified());
             prop_assert_ne!(sanitized.addr.port(), 0);
-            prop_assert_eq!(sanitized.misbehavior(), 0);
             prop_assert!(!sanitized.is_inbound());
 
             if let Some(services) = sanitized.services {
@@ -75,7 +75,7 @@ proptest! {
         let local_now: DateTime32 = chrono_now.try_into().expect("will succeed until 2038");
 
         for change in changes {
-            if let Some(changed_addr) = change.apply_to_meta_addr(addr, instant_now, chrono_now) {
+            if let Some(changed_addr) = change.apply_to_meta_addr(addr.clone(), instant_now, chrono_now) {
                 // untrusted last seen times:
                 // check that we replace None with Some, but leave Some unchanged
                 if addr.untrusted_last_seen.is_some() {
@@ -108,7 +108,7 @@ proptest! {
     ///
     /// This is the simple version of the test, which checks [`MetaAddr`]s by
     /// themselves. It detects bugs in [`MetaAddr`]s, even if there are
-    /// compensating bugs in the [`CandidateSet`] or [`AddressBook`].
+    /// compensating bugs in candidate selection or the [`AddressBook`].
     #[test]
     fn individual_peer_retry_limit_meta_addr(
         (mut addr, changes) in MetaAddrChange::addr_changes_strategy(MAX_ADDR_CHANGE)
@@ -123,12 +123,12 @@ proptest! {
         for change in changes {
             while addr.is_ready_for_connection_attempt(instant_now, chrono_now, &Mainnet) {
                 // Simulate an attempt
-                addr = if let Some(addr) = MetaAddr::new_reconnect(addr.addr)
-                    .apply_to_meta_addr(addr, instant_now, chrono_now) {
+                addr = if let Some(new_addr) = MetaAddr::new_reconnect(addr.addr)
+                    .apply_to_meta_addr(addr.clone(), instant_now, chrono_now) {
                         attempt_count += 1;
                         // Assume that this test doesn't last longer than MIN_PEER_RECONNECTION_DELAY
                         prop_assert!(attempt_count <= 1);
-                        addr
+                        new_addr
                     } else {
                         // Stop updating when an attempt comes too soon after a failure.
                         // In production these are prevented by the dialer code.
@@ -137,7 +137,7 @@ proptest! {
             }
 
             // If `change` is invalid for the current MetaAddr state, skip it.
-            if let Some(changed_addr) = change.apply_to_meta_addr(addr, instant_now, chrono_now) {
+            if let Some(changed_addr) = change.apply_to_meta_addr(addr.clone(), instant_now, chrono_now) {
                 prop_assert_eq!(changed_addr.addr, addr.addr);
                 addr = changed_addr;
             }
@@ -208,6 +208,11 @@ proptest! {
             // Check direct application
             let new_addr = change.apply_to_meta_addr(None, instant_now, chrono_now);
 
+            if matches!(change, MetaAddrChange::UpdateSelfConnection { .. }) {
+                prop_assert!(new_addr.is_none(), "self-connections must not create entries");
+                continue;
+            }
+
             prop_assert!(
                 new_addr.is_some(),
                 "applying a change to `None` should always result in a new address,\n \
@@ -229,7 +234,7 @@ proptest! {
             );
 
             let expected_result = new_addr;
-            let book_result = address_book.update(change);
+            let book_result = address_book.update(change.clone());
             let book_contents: Vec<MetaAddr> = address_book.peers().collect();
 
             // Ignore the same addresses that the address book ignores
@@ -255,7 +260,7 @@ proptest! {
                 expected_result,
             );
 
-            if let Some(book_result) = book_result {
+            if let Some(ref book_result) = book_result {
                 prop_assert_eq!(book_result.addr, addr.addr);
                 // TODO: pass times to MetaAddrChange::apply_to_meta_addr and AddressBook::update,
                 //       so the times are equal
@@ -304,7 +309,7 @@ proptest! {
     /// applied to a single peer's entries in the [`AddressBook`].
     ///
     /// This is the complex version of the test, which checks [`MetaAddr`],
-    /// [`CandidateSet`] and [`AddressBook`] together.
+    /// candidate selection and the [`AddressBook`] together.
     #[test]
     fn individual_peer_retry_limit_candidate_set(
         (addr, changes) in MetaAddrChange::addr_changes_strategy(MAX_ADDR_CHANGE)
@@ -328,21 +333,24 @@ proptest! {
         // Only put valid addresses in the address book.
         // This means some tests will start with an empty address book.
         let addrs = if addr.last_known_info_is_valid_for_outbound(&Mainnet) {
-            Some(addr)
+            Some(addr.clone())
         } else {
             None
         };
 
-        let address_book = Arc::new(std::sync::Mutex::new(AddressBook::new_with_addrs(
+        let address_book = AddressBook::new_with_addrs(
             SocketAddr::from_str("0.0.0.0:0").unwrap(),
             &Mainnet,
             DEFAULT_MAX_CONNS_PER_IP,
             MAX_ADDRS_IN_ADDRESS_BOOK,
             Span::none(),
             addrs,
-        )));
+        );
+        let (address_book, _bans_receiver, _change_sender, address_book_service, _address_metrics, _updater_guard) =
+            AddressBookUpdater::spawn_with_address_book(address_book, MIN_CHANNEL_SIZE);
         let peer_service = service_fn(|_| async { unreachable!("Service should not be called") });
-        let mut candidate_set = CandidateSet::new(address_book.clone(), peer_service);
+        let (mut next_peer_service, _crawl_service) =
+            crawler_services(address_book_service, peer_service);
 
         runtime.block_on(async move {
             tokio::time::pause();
@@ -354,7 +362,7 @@ proptest! {
             let mut attempt_count: usize = 0;
 
             for (i, change) in changes.into_iter().enumerate() {
-                while let Some(candidate_addr) = candidate_set.next().await {
+                while let Some(candidate_addr) = next_reconnect_peer(&mut next_peer_service).await {
                     prop_assert_eq!(candidate_addr.addr, addr.addr);
 
                     attempt_count += 1;
@@ -399,9 +407,9 @@ proptest! {
     ///
     /// This is the simple version of the test, which checks [`MetaAddr`]s by
     /// themselves. It detects bugs in [`MetaAddr`]s, even if there are
-    /// compensating bugs in the [`CandidateSet`] or [`AddressBook`].
+    /// compensating bugs in candidate selection or the [`AddressBook`].
     //
-    // TODO: write a similar test using the AddressBook and CandidateSet
+    // TODO: write a similar test using the AddressBook and candidate selection
     #[test]
     fn multiple_peer_retry_order_meta_addr(
         addr_changes_lists in vec(
@@ -439,18 +447,18 @@ proptest! {
 
             for change_index in 0..MAX_ADDR_CHANGE {
                 for (addr, changes) in addr_changes_lists.iter() {
-                    let addr = addrs.entry(addr.addr).or_insert(*addr);
+                    let addr = addrs.entry(addr.addr).or_insert(addr.clone());
                     let change = changes.get(change_index);
 
                     while addr.is_ready_for_connection_attempt(instant_now, chrono_now, &Mainnet) {
                         // Simulate an attempt
-                        *addr = if let Some(addr) = MetaAddr::new_reconnect(addr.addr)
-                            .apply_to_meta_addr(*addr, instant_now, chrono_now) {
-                                *attempt_counts.entry(addr.addr).or_default() += 1;
+                        *addr = if let Some(new_addr) = MetaAddr::new_reconnect(addr.addr)
+                            .apply_to_meta_addr(addr.clone(), instant_now, chrono_now) {
+                                *attempt_counts.entry(new_addr.addr).or_default() += 1;
                                 prop_assert!(
-                                    *attempt_counts.get(&addr.addr).unwrap() <= LIVE_PEER_INTERVALS + 1
+                                    *attempt_counts.get(&new_addr.addr).unwrap() <= LIVE_PEER_INTERVALS + 1
                                 );
-                                addr
+                                new_addr
                             } else {
                                 // Stop updating when an attempt comes too soon after a failure.
                                 // In production these are prevented by the dialer code.
@@ -460,7 +468,7 @@ proptest! {
 
                     // If `change` is invalid for the current MetaAddr state, skip it.
                     // If we've run out of changes for this addr, do nothing.
-                    if let Some(changed_addr) = change.and_then(|change| change.apply_to_meta_addr(*addr, instant_now, chrono_now))
+                    if let Some(changed_addr) = change.and_then(|change| change.apply_to_meta_addr(addr.clone(), instant_now, chrono_now))
                     {
                         prop_assert_eq!(changed_addr.addr, addr.addr);
                         *addr = changed_addr;

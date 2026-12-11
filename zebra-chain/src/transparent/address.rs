@@ -11,6 +11,7 @@ use crate::{
 #[cfg(test)]
 use proptest::prelude::*;
 use zcash_address::{ToAddress, ZcashAddress};
+use zcash_transparent::address::TransparentAddress;
 
 /// Transparent Zcash Addresses
 ///
@@ -25,7 +26,7 @@ use zcash_address::{ToAddress, ZcashAddress};
 /// <https://zips.z.cash/protocol/protocol.pdf#transparentaddrencoding>
 // TODO Remove this type and move to `TransparentAddress` in `zcash-transparent`.
 #[derive(
-    Clone, Eq, PartialEq, Hash, serde_with::SerializeDisplay, serde_with::DeserializeFromStr,
+    Clone, Copy, Eq, PartialEq, Hash, serde_with::SerializeDisplay, serde_with::DeserializeFromStr,
 )]
 pub enum Address {
     /// P2SH (Pay to Script Hash) addresses
@@ -75,6 +76,20 @@ impl From<Address> for ZcashAddress {
     }
 }
 
+impl TryFrom<Address> for TransparentAddress {
+    type Error = &'static str;
+
+    fn try_from(taddr: Address) -> Result<Self, Self::Error> {
+        match taddr {
+            Address::PayToScriptHash { script_hash, .. } => Ok(Self::ScriptHash(script_hash)),
+            Address::PayToPublicKeyHash { pub_key_hash, .. } => {
+                Ok(Self::PublicKeyHash(pub_key_hash))
+            }
+            Address::Tex { .. } => Err("TransparentAddress can't be a Tex address"),
+        }
+    }
+}
+
 impl fmt::Debug for Address {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut debug_struct = f.debug_struct("TransparentAddress");
@@ -107,10 +122,18 @@ impl fmt::Debug for Address {
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut bytes = io::Cursor::new(Vec::new());
-        let _ = self.zcash_serialize(&mut bytes);
+        match self {
+            // TEX addresses are Bech32m-encoded (ZIP 320), the inverse of the
+            // Bech32 branch of `FromStr`.
+            Address::Tex { .. } => f.write_str(&ZcashAddress::from(*self).encode()),
 
-        f.write_str(&bs58::encode(bytes.get_ref()).with_check().into_string())
+            Address::PayToScriptHash { .. } | Address::PayToPublicKeyHash { .. } => {
+                let mut bytes = io::Cursor::new(Vec::new());
+                let _ = self.zcash_serialize(&mut bytes);
+
+                f.write_str(&bs58::encode(bytes.get_ref()).with_check().into_string())
+            }
+        }
     }
 }
 
@@ -142,13 +165,18 @@ impl std::str::FromStr for Address {
         hash_bytes.copy_from_slice(&payload);
 
         match hrp.as_str() {
-            zcash_protocol::constants::mainnet::HRP_TEX_ADDRESS => Ok(Address::Tex {
+            zcash_address::constants::mainnet::HRP_TEX_ADDRESS => Ok(Address::Tex {
                 network_kind: NetworkKind::Mainnet,
                 validating_key_hash: hash_bytes,
             }),
 
-            zcash_protocol::constants::testnet::HRP_TEX_ADDRESS => Ok(Address::Tex {
+            zcash_address::constants::testnet::HRP_TEX_ADDRESS => Ok(Address::Tex {
                 network_kind: NetworkKind::Testnet,
+                validating_key_hash: hash_bytes,
+            }),
+
+            zcash_address::constants::regtest::HRP_TEX_ADDRESS => Ok(Address::Tex {
+                network_kind: NetworkKind::Regtest,
                 validating_key_hash: hash_bytes,
             }),
 
@@ -196,25 +224,25 @@ impl ZcashDeserialize for Address {
         reader.read_exact(&mut hash_bytes)?;
 
         match version_bytes {
-            zcash_protocol::constants::mainnet::B58_SCRIPT_ADDRESS_PREFIX => {
+            zcash_address::constants::mainnet::B58_SCRIPT_ADDRESS_PREFIX => {
                 Ok(Address::PayToScriptHash {
                     network_kind: NetworkKind::Mainnet,
                     script_hash: hash_bytes,
                 })
             }
-            zcash_protocol::constants::testnet::B58_SCRIPT_ADDRESS_PREFIX => {
+            zcash_address::constants::testnet::B58_SCRIPT_ADDRESS_PREFIX => {
                 Ok(Address::PayToScriptHash {
                     network_kind: NetworkKind::Testnet,
                     script_hash: hash_bytes,
                 })
             }
-            zcash_protocol::constants::mainnet::B58_PUBKEY_ADDRESS_PREFIX => {
+            zcash_address::constants::mainnet::B58_PUBKEY_ADDRESS_PREFIX => {
                 Ok(Address::PayToPublicKeyHash {
                     network_kind: NetworkKind::Mainnet,
                     pub_key_hash: hash_bytes,
                 })
             }
-            zcash_protocol::constants::testnet::B58_PUBKEY_ADDRESS_PREFIX => {
+            zcash_address::constants::testnet::B58_PUBKEY_ADDRESS_PREFIX => {
                 Ok(Address::PayToPublicKeyHash {
                     network_kind: NetworkKind::Testnet,
                     pub_key_hash: hash_bytes,
@@ -274,7 +302,9 @@ impl Address {
 
     /// Turns the address into the `scriptPubKey` script that can be used in a coinbase output.
     ///
-    /// TEX addresses are not supported and return an empty script.
+    /// TEX addresses return the P2PKH script for their validating key hash: per
+    /// [ZIP-320](https://zips.z.cash/zip-0320), a TEX address is a P2PKH destination
+    /// with a restriction on the sender, not on the output script.
     pub fn script(&self) -> Script {
         let mut script_bytes = Vec::new();
 
@@ -287,7 +317,8 @@ impl Address {
                 script_bytes.push(OpCode::Equal as u8);
             }
             // https://developer.bitcoin.org/devguide/transactions.html#pay-to-public-key-hash-p2pkh
-            Address::PayToPublicKeyHash { .. } => {
+            // https://zips.z.cash/zip-0320#specification
+            Address::PayToPublicKeyHash { .. } | Address::Tex { .. } => {
                 script_bytes.push(OpCode::Dup as u8);
                 script_bytes.push(OpCode::Hash160 as u8);
                 script_bytes.push(OpCode::Push20Bytes as u8);
@@ -295,7 +326,6 @@ impl Address {
                 script_bytes.push(OpCode::EqualVerify as u8);
                 script_bytes.push(OpCode::CheckSig as u8);
             }
-            Address::Tex { .. } => {}
         };
 
         Script::new(&script_bytes)
@@ -412,12 +442,96 @@ mod tests {
     }
 
     #[test]
+    fn tex_script_is_p2pkh_script() {
+        let _init_guard = zebra_test::init();
+
+        let key_hash = [7; 20];
+
+        for network_kind in [
+            NetworkKind::Mainnet,
+            NetworkKind::Testnet,
+            NetworkKind::Regtest,
+        ] {
+            let tex = Address::from_tex(network_kind, key_hash);
+            let p2pkh = Address::from_pub_key_hash(network_kind, key_hash);
+
+            assert!(
+                !tex.script().as_raw_bytes().is_empty(),
+                "a TEX address must not produce an empty, anyone-can-spend script"
+            );
+            assert_eq!(tex.script(), p2pkh.script());
+        }
+    }
+
+    #[test]
     fn from_string() {
         let _init_guard = zebra_test::init();
 
         let t_addr: Address = "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd".parse().unwrap();
 
         assert_eq!(format!("{t_addr}"), "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd");
+    }
+
+    /// The validating key hash of the ZIP 320 test vector, whose TEX address
+    /// is [`TEX_MAINNET`] and whose P2PKH address is
+    /// `t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC`.
+    const TEX_KEY_HASH: &str = "8286bf790866805397e3a947640b77a43f0b43a5";
+
+    /// The ZIP 320 test vector: [`TEX_KEY_HASH`] with the Mainnet HRP.
+    const TEX_MAINNET: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
+
+    /// [`TEX_KEY_HASH`] with the Testnet HRP.
+    const TEX_TESTNET: &str = "textest1s2rt77ggv6q989lr49rkgzmh5slsksa90ej7wz";
+
+    /// [`TEX_KEY_HASH`] with the Regtest HRP.
+    const TEX_REGTEST: &str = "texregtest1s2rt77ggv6q989lr49rkgzmh5slsksa990zqpk";
+
+    /// Parses a TEX address, checks its network kind and validating key hash,
+    /// and checks that `Display` gives the parsed string back.
+    fn check_tex_roundtrip(encoded: &str, network_kind: NetworkKind) {
+        let t_addr: Address = encoded.parse().expect("a valid TEX address");
+
+        let validating_key_hash: [u8; 20] = hex::decode(TEX_KEY_HASH)
+            .expect("valid hex")
+            .try_into()
+            .expect("20 bytes");
+        assert_eq!(t_addr, Address::from_tex(network_kind, validating_key_hash));
+
+        assert_eq!(format!("{t_addr}"), encoded);
+    }
+
+    #[test]
+    fn tex_mainnet() {
+        let _init_guard = zebra_test::init();
+
+        check_tex_roundtrip(TEX_MAINNET, NetworkKind::Mainnet);
+    }
+
+    #[test]
+    fn tex_testnet() {
+        let _init_guard = zebra_test::init();
+
+        check_tex_roundtrip(TEX_TESTNET, NetworkKind::Testnet);
+    }
+
+    #[test]
+    fn tex_regtest() {
+        let _init_guard = zebra_test::init();
+
+        check_tex_roundtrip(TEX_REGTEST, NetworkKind::Regtest);
+    }
+
+    /// A TEX address and the P2PKH address with the same key hash must not
+    /// display the same, and the P2PKH encoding is unchanged.
+    #[test]
+    fn tex_and_p2pkh_display_differently() {
+        let _init_guard = zebra_test::init();
+
+        let tex: Address = TEX_MAINNET.parse().expect("a valid TEX address");
+        let p2pkh = Address::from_pub_key_hash(NetworkKind::Mainnet, tex.hash_bytes());
+
+        assert_eq!(format!("{p2pkh}"), "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC");
+        assert_ne!(format!("{tex}"), format!("{p2pkh}"));
     }
 
     #[test]

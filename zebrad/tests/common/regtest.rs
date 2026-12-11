@@ -28,7 +28,7 @@ use zebra_test::args;
 
 use crate::common::{
     config::{os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir},
-    launch::{ZebradTestDirExt, LAUNCH_DELAY},
+    launch::{wait_for_mempool_activation, ZebradTestDirExt},
 };
 
 /// Number of blocks that should be submitted before the test is considered successful.
@@ -37,14 +37,14 @@ const NUM_BLOCKS_TO_SUBMIT: usize = 200;
 pub(crate) async fn submit_blocks_test() -> Result<()> {
     let _init_guard = zebra_test::init();
 
-    let network = Network::new_regtest(
+    let net = Network::new_regtest(
         ConfiguredActivationHeights {
             nu5: Some(100),
             ..Default::default()
         }
         .into(),
     );
-    let mut config = os_assigned_rpc_port_config(false, &network)?;
+    let mut config = os_assigned_rpc_port_config(false, &net)?;
     config.mempool.debug_enable_at_height = Some(0);
 
     let mut zebrad = testdir()?
@@ -53,15 +53,14 @@ pub(crate) async fn submit_blocks_test() -> Result<()> {
 
     let rpc_address = read_listen_addr_from_logs(&mut zebrad, OPENED_RPC_ENDPOINT_MSG)?;
 
-    tokio::time::sleep(LAUNCH_DELAY).await;
-
     let client = RpcRequestClient::new(rpc_address);
+    wait_for_mempool_activation(&client).await?;
 
     for _ in 1..=NUM_BLOCKS_TO_SUBMIT {
-        let (mut block, height) = client.block_from_template(&network).await?;
+        let (mut block, height) = client.block_from_template(&net).await?;
 
-        while !network.disable_pow()
-            && zebra_consensus::difficulty_is_valid(&block.header, &network, &height, &block.hash())
+        while !net.disable_pow()
+            && zebra_consensus::difficulty_is_valid(&block.header, &net, &height, &block.hash())
                 .is_err()
         {
             increment_big_endian(Arc::make_mut(&mut block.header).nonce.as_mut());
@@ -77,7 +76,7 @@ pub(crate) async fn submit_blocks_test() -> Result<()> {
 
     output
         .assert_was_killed()
-        .wrap_err("Possible port conflict. Are there other acceptance tests running?")
+        .wrap_err("Possible port conflict. Are there other zebrad tests running?")
 }
 
 #[allow(dead_code)]

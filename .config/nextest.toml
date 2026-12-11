@@ -1,132 +1,183 @@
 # Nextest configuration for Zebra
-# This file centralizes all test execution configuration.
+#
+# Each test tier has its own profile, and each profile sets its own default
+# filter. nextest versions differ in which filter an inheriting profile uses,
+# so never rely on `inherits` for a filter.
+#
+# Profiles:
+#   default   Local dev: unit and integration tests, without zcashd
+#   ci        CI unit and integration tests: same scope, CI-tuned scheduling and output
+#   live      Tests that need public Zcash peers
+#   e2e       Tests that need a chain disk; CI narrows them to one disk module
 
 [profile.default]
 fail-fast = true
 status-level = "pass"
+# Keep this 20-minute backstop in sync with profile.ci. In-test deadlines,
+# sequential phases, and cleanup need time to report failures before termination.
+slow-timeout = { period = "5m", terminate-after = 4 }
+# The zcashd-compat suite needs a zcashd sidecar and runs under its own profiles.
+default-filter = 'not test(/^live::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
 
-# --- Platform-specific overrides ---
+# --- CI Unit Test Profile ---
 
-# Skip Windows-incompatible tests
-[[profile.default.overrides]]
-platform = 'cfg(target_os = "windows")'
-
-filter = "not test(=trusted_chain_sync_handles_forks_correctly) and not test(=delete_old_databases)"
-
-# --- All Tests profile ---
-# CI-friendly test selection.
-#
-# Runs fast unit/integration tests and explicitly excludes:
-# - 'check_no_git_dependencies' (it has its own profile)
-# - stateful or long-running tests that require a local cache dir or external
-#   services (lightwalletd RPC/GRPC, full sync, checkpoint generation, mining
-#   RPCs, etc.).
-#
-# Notes:
-# - CI now provides a default cache directory, so stateful tests are no longer
-#   auto-skipped when the cache dir is undefined. To keep this profile fast and
-#   deterministic, we exclude those tests here and offer dedicated profiles
-#   below for running them when needed.
-# TODO: We need a better test architecture to run all non-stateful
-[profile.all-tests]
+[profile.ci]
+fail-fast = false
 failure-output = "immediate"
-default-filter = "not test(check_no_git_dependencies) and not test(=fully_synced_rpc_z_getsubtreesbyindex_snapshot_test) and not test(=lwd_rpc_test) and not test(=lwd_rpc_send_tx) and not test(=lwd_grpc_wallet) and not test(=lwd_integration) and not test(=lwd_sync_full) and not test(=lwd_sync_update) and not test(=lightwalletd_test_suite) and not test(=rpc_get_block_template) and not test(=rpc_submit_block) and not test(=get_peer_info) and not test(~generate_checkpoints_) and not test(=sync_update_mainnet) and not test(=activate_mempool_mainnet)"
+# Many of the slowest tests wait on timers or live peers rather than the CPU, so run 8 tests at a
+# time on the 4-CPU runners.
+test-threads = 8
+slow-timeout = { period = "5m", terminate-after = 4 }
+default-filter = 'not test(/^live::/) and not test(/^e2e::/) and not test(/^integration::zcashd_compat::/)'
 
-# --- Individual Test Profiles ---
+# Record retry attempts for the unit test job summary.
+[profile.ci.junit]
+path = "junit.xml"
 
-[profile.check-no-git-dependencies]
-default-filter = 'test(check_no_git_dependencies)'
+[[profile.ci.overrides]]
+filter = 'test(=integration::network::disconnects_from_misbehaving_peers)'
+retries = 2
 
-[profile.sync-large-checkpoints-empty]
-slow-timeout = { period = "60m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=sync_large_checkpoints_empty)'
+# These tests sync Mainnet and Testnet genesis from a local `GenesisPeer`. A failed initial
+# localhost handshake is not retried by `zebrad` (#11504), so retry the whole
+# attempt once; nextest still reports it as FLAKY. Keep this in sync with the
+# 'profile.default' copy below. The profile backstop leaves room for the child
+# deadlines and cleanup, including both sequential phases of the restart test.
+[[profile.ci.overrides]]
+filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::sync_one_checkpoint_testnet) or test(=integration::sync::restart_stop_at_height)'
+retries = 1
 
-[profile.sync-full-mainnet]
-slow-timeout = { period = "30000m", terminate-after = 1 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=sync_full_mainnet)'
+[[profile.ci.overrides]]
+filter = "test(=peer_set::set::tests::vectors::peer_set_ready_multiple_connections) or test(=peer_set::set::tests::vectors::peer_set_ready_single_connection) or test(=peer_set::set::tests::vectors::peer_set_rejects_connections_past_per_ip_limit) or test(=peer_set::set::tests::vectors::peer_set_route_inv_advertised_registry)"
+retries = 2
 
-[profile.sync-full-testnet]
-slow-timeout = { period = "1500m", terminate-after = 1 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=sync_full_testnet)'
+# --- Live Profile ---
 
-[profile.sync-to-mandatory-checkpoint-mainnet]
-slow-timeout = { period = "1500m", terminate-after = 1 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=sync_to_mandatory_checkpoint_mainnet)'
-
-[profile.sync-to-mandatory-checkpoint-testnet]
-slow-timeout = { period = "1500m", terminate-after = 1 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=sync_to_mandatory_checkpoint_testnet)'
-
-[profile.sync-update-mainnet]
-slow-timeout = { period = "30m", terminate-after = 2 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=sync_update_mainnet)'
-
-[profile.sync-past-mandatory-checkpoint-mainnet]
-slow-timeout = { period = "60m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=sync_past_mandatory_checkpoint_mainnet)'
-
-[profile.sync-past-mandatory-checkpoint-testnet]
-slow-timeout = { period = "60m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=sync_past_mandatory_checkpoint_testnet)'
-
-[profile.generate-checkpoints-mainnet]
-slow-timeout = { period = "90m", terminate-after = 1 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=generate_checkpoints_mainnet)'
-
-[profile.generate-checkpoints-testnet]
-slow-timeout = { period = "90m", terminate-after = 1 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=generate_checkpoints_testnet)'
-
-[profile.lwd-rpc-test]
+[profile.live]
+fail-fast = false
+failure-output = "immediate"
+# Public peers enforce per-IP connection limits, so run live Mainnet tests one at a time.
 test-threads = 1
+default-filter = 'test(/^live::/)'
+# Live tests must finish within 10 minutes.
+slow-timeout = { period = "5m", terminate-after = 2 }
+
+# Retry the handshake test when no responsive public peer is available.
+[[profile.live.overrides]]
+filter = 'test(/^live::network::/)'
+retries = 2
+
+[test-groups]
+serial-state = { max-threads = 1 }
+heavy-proving = { max-threads = 2 }
+# zcashd-compat integration tests each spawn a zebrad + zcashd on
+# bind-probed-then-released ports, so they must never run concurrently, even
+# under a parallel profile invoked with --run-ignored=all.
+serial-zcashd-compat = { max-threads = 1 }
+
+# Keep local-peer sync retries in the coverage workflow's default profile as
+# well. See the 'profile.ci' copy above.
+[[profile.default.overrides]]
+filter = 'test(=integration::sync::sync_one_checkpoint_mainnet) or test(=integration::sync::sync_one_checkpoint_testnet) or test(=integration::sync::restart_stop_at_height)'
+retries = 1
+
+# Force zcashd-compat integration tests serial in every profile, so an explicitly selected
+# parallel run cannot collide on their released RPC/P2P ports.
+[[profile.default.overrides]]
+filter = 'test(/^integration::zcashd_compat::/)'
+test-group = 'serial-zcashd-compat'
+
+[[profile.ci.overrides]]
+filter = 'test(/^integration::zcashd_compat::/)'
+test-group = 'serial-zcashd-compat'
+
+# Start the slowest tests first, so they overlap the rest of the run instead of extending it.
+[[profile.ci.overrides]]
+filter = 'test(=integration::network::disconnects_from_misbehaving_peers) or test(=integration::network::synced_node_keeps_upstream_peer_connected) or test(=integration::config::persistent_mode_peer_cache) or test(=methods::types::get_block_template::tests::coinbase)'
+priority = 100
+
+# Limit concurrent proving and verifier-key generation while other tests run.
+[[profile.ci.overrides]]
+filter = '''
+    test(=methods::types::get_block_template::tests::coinbase)
+    or test(=methods::types::get_block_template::tests::coinbase_at_nu6_3_routes_shielded_output_to_ironwood)
+    or test(=block::tests::nu7::nu7_semantic_block_ironwood_proof_and_signatures)
+    or test(=primitives::halo2::tests::orchard_verifier_routing_selects_the_correct_key)
+    or test(=primitives::halo2::tests::pre_nu6_2_proof_only_verifies_under_pre_nu6_2_key)
+'''
+test-group = 'heavy-proving'
+
+# --- E2E Profile ---
+# CI runs one test per job, each on its own copy of its disk, such as
+# -E 'test(=e2e::mainnet::tip::sync_update)'.
+
+[profile.e2e]
+fail-fast = false
+failure-output = "immediate"
+success-output = "immediate"
+default-filter = 'test(/^e2e::/)'
+# Default hard timeout for e2e tests; longer-running tests override it below.
 slow-timeout = { period = "60m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=lwd_rpc_test)'
 
-[profile.lwd-integration]
-slow-timeout = { period = "30m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=lwd_integration)'
+# Tests on the same disk share on-disk state, so run them serially. This
+# override sets only the test-group: adding slow-timeout here would shadow
+# every per-test timeout below, since nextest applies the first matching
+# override per setting.
+[[profile.e2e.overrides]]
+filter = 'test(/^e2e::/)'
+test-group = 'serial-state'
 
-[profile.lwd-sync-full]
+[[profile.e2e.overrides]]
+filter = 'test(/^e2e::mainnet::build::(tip|lwd_cache)::/)'
 slow-timeout = { period = "30000m", terminate-after = 1 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=lwd_sync_full)'
 
-[profile.lwd-sync-update]
-slow-timeout = { period = "30m", terminate-after = 2 }
-success-output = "immediate"
-default-filter = 'package(zebrad) and test(=lwd_sync_update)'
+[[profile.e2e.overrides]]
+filter = 'test(/^e2e::(mainnet|testnet)::build::checkpoint::/) or test(/^e2e::testnet::build::tip::/)'
+slow-timeout = { period = "1500m", terminate-after = 1 }
 
-[profile.lwd-grpc-wallet]
-slow-timeout = { period = "60m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=lwd_grpc_wallet)'
+[[profile.e2e.overrides]]
+filter = 'test(/^e2e::(mainnet|testnet)::tip::generate_checkpoints$/)'
+slow-timeout = { period = "90m", terminate-after = 1 }
 
-[profile.lwd-rpc-send-tx]
-slow-timeout = { period = "30m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=lwd_rpc_send_tx)'
+# --- zcashd-compat Profiles ---
 
-[profile.rpc-get-block-template]
-slow-timeout = { period = "30m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=rpc_get_block_template)'
+[profile.zcashd-compat-integration]
+# Run zcashd-compat tests one at a time to avoid port conflicts and resource exhaustion.
+test-threads = 1
+slow-timeout = { period = "15m", terminate-after = 2 }
+failure-output = "immediate"
+default-filter = 'package(zebrad) and test(~zcashd_compat)'
 
-[profile.rpc-submit-block]
-slow-timeout = { period = "30m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=rpc_submit_block)'
+[profile.zcashd-compat-smoke]
+# Fast PR smoke subset: startup, chain agreement, wallet, and depth-1 reorg.
+test-threads = 1
+slow-timeout = { period = "5m", terminate-after = 2 }
+failure-output = "immediate"
+default-filter = '''
+    package(zebrad) and (
+        test(=integration::zcashd_compat::zcashd_compat_both_processes_start)
+        or test(=integration::zcashd_compat::zcashd_compat_sidecar_follows_tip)
+        or test(=integration::zcashd_compat::zcashd_compat_miner_rpcs_disabled)
+        or test(=integration::zcashd_compat::zcashd_compat_height_and_hash_agree)
+        or test(=integration::zcashd_compat::zcashd_compat_getblock_hash_consistent)
+        or test(=integration::zcashd_compat::zcashd_compat_wallet_address_generation)
+        or test(=integration::zcashd_compat::zcashd_compat_reorg_basic_depth1)
+    )
+'''
 
-[profile.indexer-has-spending-transaction-ids]
-slow-timeout = { period = "30m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=has_spending_transaction_ids)'
+[profile.zcashd-compat-soak]
+# Long-running local soak for the reorg churn stress test.
+test-threads = 1
+slow-timeout = { period = "4h", terminate-after = 1 }
+failure-output = "immediate"
+default-filter = 'package(zebrad) and test(=integration::zcashd_compat::zcashd_compat_reorg_churn)'
 
-[profile.lightwalletd-test-suite]
-slow-timeout = { period = "60m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=lightwalletd_test_suite)'
-
-[profile.rpc-z-getsubtreesbyindex-snapshot]
-slow-timeout = { period = "30m", terminate-after = 2 }
-default-filter = 'package(zebrad) and test(=fully_synced_rpc_z_getsubtreesbyindex_snapshot_test)'
+[profile.zcashd-compat-external]
+# External mode: connect to pre-running mainnet/testnet zebrad + zcashd.
+# Set TEST_ZCASHD_COMPAT_NETWORK, TEST_ZEBRAD_RPC_ADDR,
+# TEST_ZCASHD_RPC_ADDR, and auth env vars before running.
+# No block mining — 5 minutes per test is sufficient.
+test-threads = 1
+slow-timeout = { period = "5m", terminate-after = 2 }
+failure-output = "immediate"
+default-filter = 'package(zebrad) and test(~zcashd_compat)'

@@ -30,7 +30,7 @@ use zebra_chain::{
 use crate::{
     constants,
     service::{
-        block_iter::any_ancestor_blocks,
+        block_iter::any_chain_ancestor_iter,
         check::{difficulty::POW_MEDIAN_BLOCK_SPAN, AdjustedDifficulty},
         finalized_state::ZebraDb,
         non_finalized_state::{Chain, NonFinalizedState},
@@ -69,7 +69,12 @@ where
 
 /// Returns the tip block of `chain`.
 /// If there is no chain, returns the tip of `db`.
-pub fn tip_block<C>(chain: Option<C>, db: &ZebraDb) -> Option<Arc<Block>>
+///
+/// Returns an error if primary data is incomplete. An incomplete secondary view returns `None`.
+pub fn tip_block<C>(
+    chain: Option<C>,
+    db: &ZebraDb,
+) -> Result<Option<Arc<Block>>, crate::BlockReadError>
 where
     C: AsRef<Chain>,
 {
@@ -81,7 +86,7 @@ where
     // so it is acceptable to return either tip.
     chain
         .and_then(|chain| chain.as_ref().tip_block().map(|b| b.block.clone()))
-        .or_else(|| db.tip_block())
+        .map_or_else(|| db.tip_block(), |block| Ok(Some(block)))
 }
 
 /// Returns the tip [`Height`] of `chain`.
@@ -586,6 +591,34 @@ where
     collect_chain_hashes(chain, db, intersection, stop, max_len)
 }
 
+/// Finds the fork point between the locator `known_blocks` and the best chain.
+///
+/// `known_blocks` is a block locator: hashes ordered from highest height to lowest
+/// height. Returns the height and hash of the highest locator entry that is on the best
+/// chain (in `chain` or the finalized `db`) — the most recent common ancestor — or
+/// `None` if no locator entry is on the best chain.
+///
+/// Returns `None` if the state is empty.
+pub fn find_fork_point<C>(
+    chain: Option<C>,
+    db: &ZebraDb,
+    known_blocks: Vec<block::Hash>,
+) -> Option<(Height, block::Hash)>
+where
+    C: AsRef<Chain>,
+{
+    // # Correctness
+    //
+    // See the note in `block_locator()`.
+
+    let chain = chain.as_ref();
+
+    let fork_hash = find_chain_intersection(chain, db, known_blocks)?;
+    let fork_height = height_by_hash(chain, db, fork_hash)?;
+
+    Some((fork_height, fork_hash))
+}
+
 /// Finds the first hash that's in the peer's `known_blocks` and the chain.
 /// Returns a list of headers that follow that intersection, from the chain.
 ///
@@ -642,7 +675,7 @@ pub fn next_median_time_past(
 
 /// Do a consistency check by checking the finalized tip before and after all other database queries.
 ///
-/// Returns recent blocks in reverse height order from the tip.
+/// Returns recent header times in reverse height order from the tip.
 /// Returns an error if the tip obtained before and after is not the same.
 ///
 /// # Panics
@@ -651,17 +684,19 @@ pub fn next_median_time_past(
 fn best_relevant_chain(
     non_finalized_state: &NonFinalizedState,
     db: &ZebraDb,
-) -> Result<Vec<Arc<Block>>, BoxError> {
+) -> Result<Vec<DateTime<Utc>>, BoxError> {
     let state_tip_before_queries = read::best_tip(non_finalized_state, db).ok_or_else(|| {
         BoxError::from("Zebra's state is empty, wait until it syncs to the chain tip")
     })?;
 
-    let best_relevant_chain =
-        any_ancestor_blocks(non_finalized_state, db, state_tip_before_queries.1);
-    let best_relevant_chain: Vec<_> = best_relevant_chain
-        .into_iter()
-        .take(POW_MEDIAN_BLOCK_SPAN)
-        .collect();
+    let best_relevant_chain = any_chain_ancestor_iter::<block::Header>(
+        non_finalized_state,
+        db,
+        state_tip_before_queries.1,
+    )
+    .take(POW_MEDIAN_BLOCK_SPAN)
+    .map(|header| header.time)
+    .collect::<Vec<_>>();
 
     if best_relevant_chain.is_empty() {
         return Err("missing genesis block, wait until it is committed".into());
@@ -679,22 +714,17 @@ fn best_relevant_chain(
     Ok(best_relevant_chain)
 }
 
-/// Returns the median-time-past for the provided `relevant_chain`.
+/// Returns the median-time-past for the provided header times.
 ///
-/// The `relevant_chain` has blocks in reverse height order.
+/// The `relevant_times` has header times in reverse height order.
 ///
 /// See [`next_median_time_past()`] for details.
-pub(crate) fn calculate_median_time_past(relevant_chain: Vec<Arc<Block>>) -> DateTime32 {
-    let relevant_data: Vec<DateTime<Utc>> = relevant_chain
-        .iter()
-        .map(|block| block.header.time)
-        .collect();
-
+pub(crate) fn calculate_median_time_past(relevant_times: Vec<DateTime<Utc>>) -> DateTime32 {
     // > Define the median-time-past of a block to be the median of the nTime fields of the
     // > preceding PoWMedianBlockSpan blocks (or all preceding blocks if there are fewer than
     // > PoWMedianBlockSpan). The median-time-past of a genesis block is not defined.
     // https://zips.z.cash/protocol/protocol.pdf#blockheader
-    let median_time_past = AdjustedDifficulty::median_time(relevant_data);
+    let median_time_past = AdjustedDifficulty::median_time(relevant_times);
 
     DateTime32::try_from(median_time_past).expect("valid blocks have in-range times")
 }

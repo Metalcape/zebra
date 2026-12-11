@@ -27,12 +27,13 @@ use rlimit::increase_nofile_limit;
 
 use rocksdb::{ColumnFamilyDescriptor, ErrorKind, Options, ReadOptions};
 use semver::Version;
+use tempfile::TempDir;
 use zebra_chain::{parameters::Network, primitives::byte_array::increment_big_endian};
 
 use crate::{
     database_format_version_on_disk,
     service::finalized_state::disk_format::{FromDisk, IntoDisk},
-    write_database_format_version_to_disk, Config,
+    write_database_format_version_to_disk, Config, StateInitError,
 };
 
 use super::zebra_db::transparent::{
@@ -88,10 +89,9 @@ pub struct DiskDb {
     /// The configured network for this database.
     network: Network,
 
-    /// The configured temporary database setting.
-    ///
-    /// If true, the database files are deleted on drop.
-    ephemeral: bool,
+    /// How this database was opened: a read-write primary (persistent or ephemeral)
+    /// or a read-only secondary. See [`DbMode`].
+    mode: DbMode,
 
     /// A boolean flag indicating whether the db format change task has finished
     /// applying any format changes that may have been required.
@@ -111,6 +111,13 @@ pub struct DiskDb {
     /// In [`MultiThreaded`](rocksdb::MultiThreaded) mode,
     /// only [`Drop`] requires exclusive access.
     db: Arc<DB>,
+
+    /// The temporary directory a read-only secondary instance keeps its own files in,
+    /// removed when the last clone is dropped. `None` for read-write primaries.
+    ///
+    /// Declared after `db` so the database closes before its directory is removed.
+    #[allow(dead_code)]
+    secondary_dir: Option<Arc<TempDir>>,
 }
 
 /// Wrapper struct to ensure low-level database writes go through the correct API.
@@ -380,6 +387,49 @@ pub trait ReadDisk {
         R: RangeBounds<K>;
 }
 
+/// How a [`DiskDb`] instance is opened.
+///
+/// These modes are mutually exclusive — an ephemeral database is a read-write primary
+/// this process owns and deletes on drop, a persistent database is a read-write primary
+/// whose files are kept, and a read-only secondary follows another process's primary and
+/// never writes, flushes, or deletes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DbMode {
+    /// A read-write primary backed by persistent on-disk files that are kept on drop.
+    Persistent,
+
+    /// A read-write primary backed by temporary files that are deleted on drop.
+    Ephemeral,
+
+    /// A read-only secondary that follows an existing primary's on-disk state. It never
+    /// writes, flushes, or deletes the primary's files, and only owns its temporary
+    /// secondary directory.
+    ReadOnlySecondary,
+}
+
+/// The holder of a database lock that RocksDB failed to acquire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockHolder {
+    /// Another process has the database open.
+    OtherProcess,
+
+    /// This process already has the database open.
+    ThisProcess,
+}
+
+impl DbMode {
+    /// Returns true if dropping the database should delete its files.
+    fn deletes_files_on_drop(self) -> bool {
+        matches!(self, DbMode::Ephemeral)
+    }
+
+    /// Returns true if this is a read-only secondary instance, which RocksDB does not
+    /// allow writes or flushes on.
+    fn is_read_only(self) -> bool {
+        matches!(self, DbMode::ReadOnlySecondary)
+    }
+}
+
 impl PartialEq for DiskDb {
     fn eq(&self, other: &Self) -> bool {
         if self.db.path() == other.db.path() {
@@ -388,7 +438,8 @@ impl PartialEq for DiskDb {
                 "database with same path but different network configs",
             );
             assert_eq!(
-                self.ephemeral, other.ephemeral,
+                self.mode.deletes_files_on_drop(),
+                other.mode.deletes_files_on_drop(),
                 "database with same path but different ephemeral configs",
             );
 
@@ -901,8 +952,12 @@ impl DiskDb {
         }
     }
 
-    /// The ideal open file limit for Zebra
-    const IDEAL_OPEN_FILE_LIMIT: u64 = 1024;
+    /// The ideal open file limit for Zebra.
+    ///
+    /// After subtracting [`Self::RESERVED_FILE_COUNT`], half of the remaining
+    /// descriptors are allocated to RocksDB (`max_open_files`) and half to
+    /// P2P peers, JSON-RPC, and gRPC sockets.
+    const IDEAL_OPEN_FILE_LIMIT: u64 = 16_384;
 
     /// The minimum number of open files for Zebra to operate normally. Also used
     /// as the default open file limit, when the OS doesn't tell us how many
@@ -965,9 +1020,13 @@ impl DiskDb {
     /// with the supplied column families, preserving any existing column families,
     /// and returns a shared low-level database wrapper.
     ///
+    /// # Errors
+    ///
+    /// - In read-only mode, if the cache directory is missing or unreadable.
+    ///
     /// # Panics
     ///
-    /// - If the cache directory does not exist and can't be created.
+    /// - In read-write mode, if the cache directory does not exist and can't be created.
     /// - If the database cannot be opened for whatever reason.
     pub fn new(
         config: &Config,
@@ -976,10 +1035,30 @@ impl DiskDb {
         network: &Network,
         column_families_in_code: impl IntoIterator<Item = String>,
         read_only: bool,
-    ) -> DiskDb {
+    ) -> Result<DiskDb, StateInitError> {
+        // `ephemeral` and `read_only` describe mutually-exclusive modes: an ephemeral
+        // database is a read-write primary this process owns and deletes on drop, while
+        // a read-only secondary follows another process's primary and must never delete
+        // it. Combining them is a configuration error — it would delete the primary's
+        // files on drop — so reject it here rather than silently coercing it (a check
+        // that must hold in release builds, not just debug).
+        let mode = match (read_only, config.ephemeral) {
+            (true, true) => return Err(StateInitError::ReadOnlyEphemeralConflict),
+            (true, false) => DbMode::ReadOnlySecondary,
+            (false, true) => DbMode::Ephemeral,
+            (false, false) => DbMode::Persistent,
+        };
+
         // If the database is ephemeral, we don't need to check the cache directory.
         if !config.ephemeral {
-            DiskDb::validate_cache_dir(&config.cache_dir);
+            if read_only {
+                // A read-only secondary instance must never create the primary cache
+                // directory: the primary zebrad owns it. At most, verify it already
+                // exists and is readable, and fail with a clear error otherwise.
+                DiskDb::check_cache_dir_readable(&config.cache_dir)?;
+            } else {
+                DiskDb::validate_cache_dir(&config.cache_dir);
+            }
         }
 
         let db_kind = db_kind.as_ref();
@@ -990,22 +1069,26 @@ impl DiskDb {
         let column_families =
             DiskDb::construct_column_families(db_options.clone(), &path, column_families_in_code);
 
-        let db_result = if read_only {
-            // Use a tempfile for the secondary instance cache directory
-            let secondary_config = Config {
-                ephemeral: true,
-                ..config.clone()
-            };
-            let secondary_path =
-                secondary_config.db_path("secondary_state", format_version_in_code.major, network);
-            let create_dir_result = std::fs::create_dir_all(&secondary_path);
+        let secondary_dir = read_only.then(|| {
+            let secondary_dir = tempfile::Builder::new()
+                .prefix(&format!(
+                    "zebra-secondary_state-v{}-{}-",
+                    format_version_in_code.major,
+                    network.directory_name(),
+                ))
+                .tempdir()
+                .expect("temporary directory is created successfully");
 
-            info!(?create_dir_result, "creating secondary db directory");
+            info!(path = ?secondary_dir.path(), "created secondary db directory");
 
+            Arc::new(secondary_dir)
+        });
+
+        let db_result = if let Some(secondary_dir) = &secondary_dir {
             DB::open_cf_descriptors_as_secondary(
                 &db_options,
-                &path,
-                &secondary_path,
+                path.as_path(),
+                secondary_dir.path(),
                 column_families,
             )
         } else {
@@ -1020,30 +1103,64 @@ impl DiskDb {
                     db_kind: db_kind.to_string(),
                     format_version_in_code: format_version_in_code.clone(),
                     network: network.clone(),
-                    ephemeral: config.ephemeral,
+                    mode,
                     db: Arc::new(db),
+                    secondary_dir,
                     finished_format_upgrades: Arc::new(AtomicBool::new(false)),
                 };
 
                 db.assert_default_cf_is_empty();
 
-                db
+                Ok(db)
             }
 
-            Err(e) if matches!(e.kind(), ErrorKind::Busy | ErrorKind::IOError) => panic!(
-                "Database likely already open {path:?} \
-                         Hint: Check if another zebrad process is running."
-            ),
+            Err(e) => match (DiskDb::lock_holder(e.as_ref()), e.kind()) {
+                (Some(LockHolder::OtherProcess), _) => panic!(
+                    "Database {path:?} is locked by another process. \
+                     Hint: Check if another zebrad process is running. \
+                     Error: {e}"
+                ),
 
-            Err(e) => panic!(
-                "Opening database {path:?} failed. \
-                        Hint: Try changing the state cache_dir in the Zebra config. \
-                        Error: {e}",
-            ),
+                (Some(LockHolder::ThisProcess), _) => panic!(
+                    "Database {path:?} is already open in this zebrad process. \
+                     This is a bug in Zebra. \
+                     Error: {e}"
+                ),
+
+                (None, ErrorKind::IOError) => panic!(
+                    "I/O error opening database {path:?}. \
+                     Hint: Check that the state cache_dir exists, is mounted, \
+                     is writable by zebrad, and has free disk space. \
+                     Error: {e}"
+                ),
+
+                (None, _) => panic!(
+                    "Opening database {path:?} failed. \
+                     Hint: Try changing the state cache_dir in the Zebra config. \
+                     Error: {e}",
+                ),
+            },
         }
     }
 
     // Accessor methods
+
+    /// Returns true for a secondary instance following a primary database.
+    pub(super) fn is_read_only(&self) -> bool {
+        self.mode.is_read_only()
+    }
+
+    /// Returns an iterator borrowing raw keys and values without serialized copies.
+    pub(super) fn raw_iterator_cf_opt<C>(
+        &self,
+        cf: &C,
+        options: ReadOptions,
+    ) -> rocksdb::DBRawIteratorWithThreadMode<'_, DB>
+    where
+        C: rocksdb::AsColumnFamilyRef,
+    {
+        self.db.raw_iterator_cf_opt(cf, options)
+    }
 
     /// Returns the configured database kind for this database.
     pub fn db_kind(&self) -> String {
@@ -1238,7 +1355,7 @@ impl DiskDb {
     }
 
     /// Returns the database options for the finalized state database.
-    fn options() -> rocksdb::Options {
+    pub(crate) fn options() -> rocksdb::Options {
         let mut opts = rocksdb::Options::default();
         let mut block_based_opts = rocksdb::BlockBasedOptions::default();
 
@@ -1284,8 +1401,8 @@ impl DiskDb {
 
     /// Calculate the database's share of `open_file_limit`
     fn get_db_open_file_limit(open_file_limit: u64) -> u64 {
-        // Give the DB half the files, and reserve half the files for peers
-        (open_file_limit - DiskDb::RESERVED_FILE_COUNT) / 2
+        // Give the DB half the files, and reserve half the files for peers and RPC/gRPC sockets.
+        open_file_limit.saturating_sub(DiskDb::RESERVED_FILE_COUNT) / 2
     }
 
     /// Increase the open file limit for this process to `IDEAL_OPEN_FILE_LIMIT`.
@@ -1304,9 +1421,11 @@ impl DiskDb {
         // (`zebra-state` database).
         //
         // On Unix-based platforms, `increase_nofile_limit` changes the limit for
-        // both database files and TCP connections.
+        // both database files and TCP connections (clamping to `hard` and, on
+        // macOS, `kern.maxfilesperproc`).
         //
-        // But it doesn't do anything on Windows in rlimit 0.7.0.
+        // On Windows, `rlimit`'s `increase_nofile_limit` is a no-op that returns
+        // `Ok(lim)` without calling `_setmaxstdio`.
         //
         // On Windows, the default limits are:
         // - 512 high-level stream I/O files (via the C standard functions),
@@ -1316,8 +1435,8 @@ impl DiskDb {
         // https://docs.microsoft.com/en-us/cpp/c-runtime-library/reference/setmaxstdio?view=msvc-160#remarks
         // http://smallvoid.com/article/winnt-tcpip-max-limit.html
         //
-        // `zebra-state`'s `IDEAL_OPEN_FILE_LIMIT` is much less than
-        // the Windows low-level I/O file limit.
+        // `get_db_open_file_limit(IDEAL_OPEN_FILE_LIMIT)` (`8_168`) stays below
+        // Windows' 8192 low-level I/O file limit, and RocksDB uses Win32 handles.
         //
         // The [`setmaxstdio` and `getmaxstdio`](https://docs.rs/rlimit/latest/rlimit/#windows)
         // functions from the `rlimit` crate only change the high-level I/O file limit.
@@ -1439,7 +1558,7 @@ impl DiskDb {
             let mut ephemeral_note = "";
 
             if force {
-                if self.ephemeral {
+                if self.mode.deletes_files_on_drop() {
                     ephemeral_note = " and removing ephemeral files";
                 }
 
@@ -1457,7 +1576,7 @@ impl DiskDb {
                     ephemeral_note,
                 );
             } else {
-                if self.ephemeral {
+                if self.mode.deletes_files_on_drop() {
                     ephemeral_note = " and files";
                 }
 
@@ -1482,39 +1601,42 @@ impl DiskDb {
         let path = self.path();
         debug!(?path, "flushing database to disk");
 
-        // These flushes can fail during forced shutdown or during Drop after a shutdown,
-        // particularly in tests. If they fail, there's nothing we can do about it anyway.
-        if let Err(error) = self.db.flush() {
-            let error = format!("{error:?}");
-            if error.to_ascii_lowercase().contains("shutdown in progress") {
-                debug!(
-                    ?error,
-                    ?path,
-                    "expected shutdown error flushing database SST files to disk"
-                );
-            } else {
-                info!(
-                    ?error,
-                    ?path,
-                    "unexpected error flushing database SST files to disk during shutdown"
-                );
+        // A read-only secondary instance has nothing to flush, and RocksDB rejects
+        // `flush()`/`flush_wal()` on secondaries with "Not supported operation in
+        // secondary mode". Only a read-write primary needs flushing on shutdown.
+        if !self.mode.is_read_only() {
+            // These flushes can fail during forced shutdown or during Drop after a shutdown,
+            // particularly in tests. If they fail, there's nothing we can do about it anyway.
+            if let Err(error) = self.db.flush() {
+                if matches!(error.kind(), ErrorKind::ShutdownInProgress) {
+                    debug!(
+                        ?error,
+                        ?path,
+                        "expected shutdown error flushing database SST files to disk"
+                    );
+                } else {
+                    info!(
+                        ?error,
+                        ?path,
+                        "unexpected error flushing database SST files to disk during shutdown"
+                    );
+                }
             }
-        }
 
-        if let Err(error) = self.db.flush_wal(true) {
-            let error = format!("{error:?}");
-            if error.to_ascii_lowercase().contains("shutdown in progress") {
-                debug!(
-                    ?error,
-                    ?path,
-                    "expected shutdown error flushing database WAL buffer to disk"
-                );
-            } else {
-                info!(
-                    ?error,
-                    ?path,
-                    "unexpected error flushing database WAL buffer to disk during shutdown"
-                );
+            if let Err(error) = self.db.flush_wal(true) {
+                if matches!(error.kind(), ErrorKind::ShutdownInProgress) {
+                    debug!(
+                        ?error,
+                        ?path,
+                        "expected shutdown error flushing database WAL buffer to disk"
+                    );
+                } else {
+                    info!(
+                        ?error,
+                        ?path,
+                        "unexpected error flushing database WAL buffer to disk during shutdown"
+                    );
+                }
             }
         }
 
@@ -1599,7 +1721,7 @@ impl DiskDb {
         // This function and all functions that it calls should avoid cloning the shared database
         // instance. See `shutdown()` for details.
 
-        if !self.ephemeral {
+        if !self.mode.deletes_files_on_drop() {
             return;
         }
 
@@ -1664,6 +1786,49 @@ impl DiskDb {
                 self.zs_is_empty(&default_cf),
                 "Zebra should not store data in the 'default' column family"
             );
+        }
+    }
+
+    // Checks that a cache directory already exists and is readable, without creating it.
+    //
+    // Used when opening a read-only secondary instance, which must never create the
+    // primary's cache directory. Returns a [`StateInitError`] if the directory is missing
+    // or unreadable.
+    pub(crate) fn check_cache_dir_readable(
+        cache_dir: &std::path::Path,
+    ) -> Result<(), StateInitError> {
+        match fs::read_dir(cache_dir) {
+            Ok(_) => Ok(()),
+            Err(source) => Err(StateInitError::ReadOnlyCacheDirUnreadable {
+                path: cache_dir.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    /// Returns who holds the database lock, if the RocksDB open error `message` means
+    /// the lock is already held.
+    ///
+    /// RocksDB reports a held lock as an I/O error, so the message text is the only way
+    /// to tell it apart from other I/O errors. These are the strings RocksDB 10.4 writes
+    /// in `env/fs_posix.cc` and `port/win/env_win.cc`. A held `fcntl` lock fails with
+    /// `EAGAIN` or `EACCES`; other `fcntl` failures, such as `ENOLCK` on a filesystem
+    /// without lock support, are not a held lock. The Windows check matches the English
+    /// system message, so on other system languages a held lock is reported as an I/O
+    /// error, which still includes the RocksDB error.
+    fn lock_holder(message: &str) -> Option<LockHolder> {
+        let posix_lock_held = message.contains("While lock file")
+            && (message.contains("Resource temporarily unavailable")
+                || message.contains("Permission denied"));
+        let windows_lock_held = message.contains("Failed to create lock file")
+            && message.contains("being used by another process");
+
+        if posix_lock_held || windows_lock_held {
+            Some(LockHolder::OtherProcess)
+        } else if message.contains("lock hold by current process") {
+            Some(LockHolder::ThisProcess)
+        } else {
+            None
         }
     }
 

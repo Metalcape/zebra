@@ -2,7 +2,6 @@
 //! seen, and what services they provide.
 
 use std::{
-    cmp::Reverse,
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
@@ -11,18 +10,18 @@ use std::{
 
 use chrono::Utc;
 use indexmap::IndexMap;
-use ordered_map::OrderedMap;
 use tokio::sync::watch;
 use tracing::Span;
 
 use zebra_chain::{parameters::Network, serialization::DateTime32};
 
 use crate::{
+    connection_metrics::network_kind_label,
     constants::{self, ADDR_RESPONSE_LIMIT_DENOMINATOR, MAX_ADDRS_IN_MESSAGE},
     meta_addr::MetaAddrChange,
-    protocol::external::{canonical_peer_addr, canonical_socket_addr},
+    protocol::external::{canonical_peer_addr, canonical_socket_addr, connection_limit_key},
     types::MetaAddr,
-    AddressBookPeers, PeerAddrState, PeerSocketAddr,
+    AddressBookPeers, BanList, PeerAddrState, PeerSocketAddr,
 };
 
 #[cfg(test)]
@@ -64,25 +63,31 @@ mod tests;
 #[derive(Debug)]
 pub struct AddressBook {
     /// Peer listener addresses, suitable for outbound connections,
-    /// in connection attempt order.
+    /// with entries in ascending [`MetaAddr`] reconnection-attempt order.
     ///
     /// Some peers in this list might have open outbound or inbound connections.
-    ///
-    /// We reverse the comparison order, because the standard library
-    /// ([`BTreeMap`](std::collections::BTreeMap)) sorts in ascending order, but
-    /// [`OrderedMap`] sorts in descending order.
-    by_addr: OrderedMap<PeerSocketAddr, MetaAddr, Reverse<MetaAddr>>,
+    by_addr: IndexMap<PeerSocketAddr, MetaAddr>,
 
-    /// The address with a last_connection_state of [`PeerAddrState::Responded`] and
-    /// the most recent `last_response` time by IP.
+    /// The address with a [`PeerAddrState::Responded`](PeerAddrState) last connection state and
+    /// the most recent `last_response` time per IPv4 address or IPv6 `/64` subnet.
     ///
     /// This is used to avoid initiating outbound connections past [`Config::max_connections_per_ip`](crate::config::Config), and
     /// currently only supports a `max_connections_per_ip` of 1, and must be `None` when used with a greater `max_connections_per_ip`.
     // TODO: Replace with `by_ip: HashMap<IpAddr, BTreeMap<DateTime32, MetaAddr>>` to support configured `max_connections_per_ip` greater than 1
     most_recent_by_ip: Option<HashMap<IpAddr, MetaAddr>>,
 
-    /// A list of banned addresses, with the time they were banned.
-    bans_by_ip: Arc<IndexMap<IpAddr, Instant>>,
+    /// The peer groups banned for misbehaviour.
+    ///
+    /// [`BanList`] applies the peer group mapping and ban expiry, so banning an
+    /// IPv6 peer bans its whole `/64`: otherwise a peer holding a `/64` evades
+    /// its ban by reconnecting from any of the 2⁶⁴ other addresses it already
+    /// controls.
+    bans: BanList,
+
+    /// Outbound targets and their most recent nonce-reuse time, oldest first.
+    /// Suppression expires after [`constants::SELF_CONNECTION_SUPPRESSION_DURATION`].
+    /// Bounded by `addr_limit`; the oldest target can be retried after eviction.
+    self_addrs: IndexMap<PeerSocketAddr, tokio::time::Instant>,
 
     /// The local listener address.
     local_listener: SocketAddr,
@@ -158,7 +163,8 @@ impl AddressBook {
         // Avoid initiating outbound handshakes when max_connections_per_ip is 1.
         let should_limit_outbound_conns_per_ip = max_connections_per_ip == 1;
         let mut new_book = AddressBook {
-            by_addr: OrderedMap::new(|meta_addr| Reverse(*meta_addr)),
+            by_addr: IndexMap::new(),
+            self_addrs: IndexMap::new(),
             local_listener: canonical_socket_addr(local_listener),
             network: network.clone(),
             addr_limit: constants::MAX_ADDRS_IN_ADDRESS_BOOK,
@@ -166,11 +172,26 @@ impl AddressBook {
             address_metrics_tx,
             last_address_log: None,
             most_recent_by_ip: should_limit_outbound_conns_per_ip.then(HashMap::new),
-            bans_by_ip: Default::default(),
+            bans: Default::default(),
         };
 
         new_book.update_metrics(instant_now, chrono_now);
         new_book
+    }
+
+    fn insert_meta_addr(&mut self, mut meta_addr: MetaAddr) -> Option<MetaAddr> {
+        meta_addr.addr = canonical_peer_addr(meta_addr.addr);
+        let addr = meta_addr.addr;
+        let previous = self.by_addr.shift_remove(&addr);
+        let insertion_index = self
+            .by_addr
+            .partition_point(|_, existing| existing < &meta_addr);
+        let unexpected_previous = self.by_addr.shift_insert(insertion_index, addr, meta_addr);
+        debug_assert!(
+            unexpected_previous.is_none(),
+            "the existing address was removed before indexed insertion",
+        );
+        previous
     }
 
     /// Construct an [`AddressBook`] with the given `local_listener`, `network`,
@@ -215,16 +236,16 @@ impl AddressBook {
             .map(|meta_addr| (meta_addr.addr, meta_addr));
 
         for (socket_addr, meta_addr) in addrs {
-            // overwrite any duplicate addresses
-            new_book.by_addr.insert(socket_addr, meta_addr);
             // Add the address to `most_recent_by_ip` if it has responded
-            if new_book.should_update_most_recent_by_ip(meta_addr) {
+            if new_book.should_update_most_recent_by_ip(&meta_addr) {
                 new_book
                     .most_recent_by_ip
                     .as_mut()
                     .expect("should be some when should_update_most_recent_by_ip is true")
-                    .insert(socket_addr.ip(), meta_addr);
+                    .insert(connection_limit_key(socket_addr.ip()), meta_addr.clone());
             }
+            // overwrite any duplicate addresses
+            let _ = new_book.insert_meta_addr(meta_addr);
             // exit as soon as we get enough addresses
             if new_book.by_addr.len() >= addr_limit {
                 break;
@@ -288,15 +309,14 @@ impl AddressBook {
 
         let mut peers = self.by_addr.clone();
 
-        // Unconditionally add our local listener address to the advertised peers,
-        // to replace any self-connection failures. The address book and change
-        // constructors make sure that the SocketAddr is canonical.
+        // Advertise our local listener even when it is suppressed as a dial target.
+        // The address book and change constructors make sure the SocketAddr is canonical.
         let local_listener = self.local_listener_meta_addr(now);
         peers.insert(local_listener.addr, local_listener);
 
         // Then sanitize and shuffle
         let mut peers: Vec<MetaAddr> = peers
-            .descending_values()
+            .values()
             .filter_map(|meta_addr| meta_addr.sanitize(&self.network))
             // # Security
             //
@@ -310,7 +330,7 @@ impl AddressBook {
             .filter(|addr| addr.is_active_for_gossip(now))
             .collect();
 
-        peers.shuffle(&mut rand::thread_rng());
+        peers.shuffle(&mut rand::rng());
 
         peers
     }
@@ -324,7 +344,7 @@ impl AddressBook {
 
         // Get peers in preferred order, then keep the recently active ones
         peers
-            .descending_values()
+            .values()
             // # Security
             //
             // Remove peers that:
@@ -333,7 +353,7 @@ impl AddressBook {
             //
             // This prevents Zebra from caching nodes that are likely unreachable,
             // which improves startup time and reliability.
-            .filter(|addr| addr.is_active_for_gossip(now))
+            .filter(|addr| !addr.is_inbound() && addr.is_active_for_gossip(now))
             .cloned()
             .collect()
     }
@@ -343,15 +363,7 @@ impl AddressBook {
     /// Converts `addr` to a canonical address before looking it up.
     pub fn get(&mut self, addr: PeerSocketAddr) -> Option<MetaAddr> {
         let addr = canonical_peer_addr(*addr);
-
-        // Unfortunately, `OrderedMap` doesn't implement `get`.
-        let meta_addr = self.by_addr.remove(&addr);
-
-        if let Some(meta_addr) = meta_addr {
-            self.by_addr.insert(addr, meta_addr);
-        }
-
-        meta_addr
+        self.by_addr.get(&addr).cloned()
     }
 
     /// Returns true if `updated` needs to be applied to the recent outbound peer connection IP cache.
@@ -366,12 +378,12 @@ impl AddressBook {
     /// - this is the only field checked by `has_connection_recently_responded()`
     ///
     /// See [`AddressBook::is_ready_for_connection_attempt_with_ip`] for more details.
-    fn should_update_most_recent_by_ip(&self, updated: MetaAddr) -> bool {
+    fn should_update_most_recent_by_ip(&self, updated: &MetaAddr) -> bool {
         let Some(most_recent_by_ip) = self.most_recent_by_ip.as_ref() else {
             return false;
         };
 
-        if let Some(previous) = most_recent_by_ip.get(&updated.addr.ip()) {
+        if let Some(previous) = most_recent_by_ip.get(&connection_limit_key(updated.addr.ip())) {
             updated.last_connection_state == PeerAddrState::Responded
                 && updated.last_response() > previous.last_response()
         } else {
@@ -386,7 +398,7 @@ impl AddressBook {
             return false;
         };
 
-        if let Some(previous) = most_recent_by_ip.get(&addr.ip()) {
+        if let Some(previous) = most_recent_by_ip.get(&connection_limit_key(addr.ip())) {
             previous.addr == addr
         } else {
             false
@@ -412,10 +424,60 @@ impl AddressBook {
     /// As an exception, this function can ignore all changes for specific
     /// [`PeerSocketAddr`]s. Ignored addresses will never be used to connect to
     /// peers.
-    #[allow(clippy::unwrap_in_result)]
     pub fn update(&mut self, change: MetaAddrChange) -> Option<MetaAddr> {
-        if self.bans_by_ip.contains_key(&change.addr().ip()) {
-            tracing::warn!(
+        let previous_len = self.by_addr.len();
+        let updated = self.update_without_metrics(change);
+
+        if updated.is_some() || self.by_addr.len() != previous_len {
+            self.update_metrics(Instant::now(), Utc::now());
+        }
+
+        updated
+    }
+
+    /// Applies `change`, without refreshing the address metrics.
+    ///
+    /// # Correctness
+    ///
+    /// Callers must call [`AddressBook::update_metrics`] once they have finished applying
+    /// changes, and only once: a refresh walks the address book several times, under the
+    /// mutex, so refreshing per change makes a batch quadratic.
+    #[allow(clippy::unwrap_in_result)]
+    fn update_without_metrics(&mut self, change: MetaAddrChange) -> Option<MetaAddr> {
+        let addr = change.addr();
+        let now = tokio::time::Instant::now();
+        if self.self_addrs.get(&addr).is_some_and(|suppressed_at| {
+            now.saturating_duration_since(*suppressed_at)
+                >= constants::SELF_CONNECTION_SUPPRESSION_DURATION
+        }) {
+            self.self_addrs.shift_remove(&addr);
+        }
+        if matches!(change, MetaAddrChange::UpdateSelfConnection { .. }) {
+            // A peer can echo an observed nonce, so bound this remote-influenced map.
+            // Refresh the time and eviction order only for a new nonce-reuse failure.
+            self.self_addrs.shift_remove(&addr);
+            self.self_addrs.insert(addr, now);
+            if self.self_addrs.len() > self.addr_limit {
+                self.self_addrs.shift_remove_index(0);
+            }
+            self.by_addr.shift_remove(&addr);
+            if self.should_remove_most_recent_by_ip(addr) {
+                if let Some(recent) = self.most_recent_by_ip.as_mut() {
+                    recent.remove(&connection_limit_key(addr.ip()));
+                }
+            }
+            return None;
+        }
+        // Misbehavior still needs to reach the group-ban path below.
+        if self.self_addrs.contains_key(&addr)
+            && !matches!(change, MetaAddrChange::UpdateMisbehavior { .. })
+        {
+            return None;
+        }
+
+        if self.bans.is_banned(change.addr().ip()) {
+            // Remote peers control how often this fires, so keep it below `warn` (#11134).
+            tracing::debug!(
                 ?change,
                 "attempted to add a banned peer addr to address book"
             );
@@ -424,12 +486,13 @@ impl AddressBook {
 
         let previous = self.get(change.addr());
 
-        let _guard = self.span.enter();
+        let span = self.span.clone();
+        let _guard = span.enter();
 
         let instant_now = Instant::now();
         let chrono_now = Utc::now();
 
-        let updated = change.apply_to_meta_addr(previous, instant_now, chrono_now);
+        let updated = change.apply_to_meta_addr(previous.clone(), instant_now, chrono_now);
 
         trace!(
             ?change,
@@ -440,42 +503,70 @@ impl AddressBook {
             "calculated updated address book entry",
         );
 
-        if let Some(updated) = updated {
-            if updated.misbehavior() >= constants::MAX_PEER_MISBEHAVIOR_SCORE {
-                // Ban and skip outbound connections with excessively misbehaving peers.
-                let banned_ip = updated.addr.ip();
-                let bans_by_ip = Arc::make_mut(&mut self.bans_by_ip);
+        if let Some(ref updated) = updated {
+            let score = change.misbehavior_score();
+            // Currently, scores are always either `0` or
+            // `MAX_PEER_MISBEHAVIOR_SCORE` (ban), so there is no need to
+            // accumulate scores. Do that here if we ever support partial
+            // scores.
 
-                bans_by_ip.insert(banned_ip, Instant::now());
-                if bans_by_ip.len() > constants::MAX_BANNED_IPS {
-                    // Remove the oldest banned IP from the address book.
-                    bans_by_ip.shift_remove_index(0);
+            if score != 0 && score != constants::MAX_PEER_MISBEHAVIOR_SCORE {
+                warn!(
+                    ?change,
+                    score,
+                    expected = constants::MAX_PEER_MISBEHAVIOR_SCORE,
+                    "programming error: misbehavior score is not 0 or \
+                     MAX_PEER_MISBEHAVIOR_SCORE, scores are not accumulated, \
+                     so a score below the threshold is dropped",
+                );
+            }
+
+            if score >= constants::MAX_PEER_MISBEHAVIOR_SCORE {
+                // # Security
+                //
+                // Ban the peer's whole group, not the individual address. A peer
+                // that rotates through the addresses of its `/64` — or just
+                // reconnects from a new source port, which is a different
+                // address book entry — would otherwise evade the ban.
+                let group = connection_limit_key(updated.addr.ip());
+                self.bans.ban(group);
+
+                // `most_recent_by_ip` is only populated when
+                // `max_connections_per_ip == 1`. The ban path runs for any
+                // configured value, so we must guard the optional cache rather
+                // than unwrap it.
+                if let Some(most_recent_by_ip) = self.most_recent_by_ip.as_mut() {
+                    most_recent_by_ip.remove(&group);
                 }
 
-                self.most_recent_by_ip
-                    .as_mut()
-                    .expect("should be some when should_remove_most_recent_by_ip is true")
-                    .remove(&banned_ip);
-
+                // Remove every address in the banned group, not just the one
+                // that crossed the threshold: the rest of an IPv6 `/64` belongs
+                // to the same peer.
                 let banned_addrs: Vec<_> = self
                     .by_addr
-                    .descending_keys()
-                    .skip_while(|addr| addr.ip() != banned_ip)
-                    .take_while(|addr| addr.ip() == banned_ip)
+                    .keys()
+                    .filter(|addr| connection_limit_key(addr.ip()) == group)
                     .cloned()
                     .collect();
 
                 for addr in banned_addrs {
-                    self.by_addr.remove(&addr);
+                    let _ = self.by_addr.shift_remove(&addr);
                 }
 
                 warn!(
                     ?updated,
+                    score,
+                    reason = change.misbehavior_reason(),
                     total_peers = self.by_addr.len(),
                     recent_peers = self.recently_live_peers(chrono_now).len(),
                     "banned ip and removed banned peer addresses from address book",
                 );
 
+                return None;
+            }
+
+            // A sub-threshold misbehavior report must not restore a suppressed target.
+            if self.self_addrs.contains_key(&addr) {
                 return None;
             }
 
@@ -496,16 +587,16 @@ impl AddressBook {
                 return None;
             }
 
-            self.by_addr.insert(updated.addr, updated);
-
             // Add the address to `most_recent_by_ip` if it sent the most recent
             // response Zebra has received from this IP.
             if self.should_update_most_recent_by_ip(updated) {
                 self.most_recent_by_ip
                     .as_mut()
                     .expect("should be some when should_update_most_recent_by_ip is true")
-                    .insert(updated.addr.ip(), updated);
+                    .insert(connection_limit_key(updated.addr.ip()), updated.clone());
             }
+
+            let _ = self.insert_meta_addr(updated.clone());
 
             debug!(
                 ?change,
@@ -529,7 +620,7 @@ impl AddressBook {
                     .next_back()
                     .expect("just checked there is at least one peer");
 
-                self.by_addr.remove(&surplus_peer.addr);
+                let _ = self.by_addr.shift_remove(&surplus_peer.addr);
 
                 // Check if this surplus peer's addr matches that in `most_recent_by_ip`
                 // for this the surplus peer's ip to remove it there as well.
@@ -537,7 +628,7 @@ impl AddressBook {
                     self.most_recent_by_ip
                         .as_mut()
                         .expect("should be some when should_remove_most_recent_by_ip is true")
-                        .remove(&surplus_peer.addr.ip());
+                        .remove(&connection_limit_key(surplus_peer.addr.ip()));
                 }
 
                 debug!(
@@ -550,9 +641,6 @@ impl AddressBook {
             }
 
             assert!(self.len() <= self.addr_limit);
-
-            std::mem::drop(_guard);
-            self.update_metrics(instant_now, chrono_now);
         }
 
         updated
@@ -577,12 +665,12 @@ impl AddressBook {
             recent_peers = self.recently_live_peers(chrono_now).len(),
         );
 
-        if let Some(entry) = self.by_addr.remove(&removed_addr) {
+        if let Some(entry) = self.by_addr.shift_remove(&removed_addr) {
             // Check if this surplus peer's addr matches that in `most_recent_by_ip`
             // for this the surplus peer's ip to remove it there as well.
             if self.should_remove_most_recent_by_ip(entry.addr) {
                 if let Some(most_recent_by_ip) = self.most_recent_by_ip.as_mut() {
-                    most_recent_by_ip.remove(&entry.addr.ip());
+                    most_recent_by_ip.remove(&connection_limit_key(entry.addr.ip()));
                 }
             }
 
@@ -611,11 +699,14 @@ impl AddressBook {
     /// Returns peers in reconnection attempt order, including recently connected peers.
     pub fn peers(&'_ self) -> impl DoubleEndedIterator<Item = MetaAddr> + '_ {
         let _guard = self.span.enter();
-        self.by_addr.descending_values().cloned()
+        self.by_addr.values().cloned()
     }
 
     /// Is this IP ready for a new outbound connection attempt?
     /// Checks if the outbound connection with the most recent response at this IP has recently responded.
+    ///
+    /// IPv6 addresses are compared by `/64` subnet, so reconnection attempts
+    /// from one machine's other addresses in that subnet are throttled too.
     ///
     /// Note: last_response times may remain live for a long time if the local clock is changed to an earlier time.
     fn is_ready_for_connection_attempt_with_ip(
@@ -623,11 +714,12 @@ impl AddressBook {
         ip: &IpAddr,
         chrono_now: chrono::DateTime<Utc>,
     ) -> bool {
+        let limit_key = connection_limit_key(*ip);
         let Some(most_recent_by_ip) = self.most_recent_by_ip.as_ref() else {
             // if we're not checking IPs, any connection is allowed
             return true;
         };
-        let Some(same_ip_peer) = most_recent_by_ip.get(ip) else {
+        let Some(same_ip_peer) = most_recent_by_ip.get(&limit_key) else {
             // If there's no entry for this IP, any connection is allowed
             return true;
         };
@@ -643,12 +735,14 @@ impl AddressBook {
     ) -> impl DoubleEndedIterator<Item = MetaAddr> + '_ {
         let _guard = self.span.enter();
 
-        // Skip live peers, and peers pending a reconnect attempt.
+        // Skip live peers, banned peers, and peers pending a reconnect attempt.
         // The peers are already stored in sorted order.
         self.by_addr
-            .descending_values()
+            .values()
             .filter(move |peer| {
-                peer.is_ready_for_connection_attempt(instant_now, chrono_now, &self.network)
+                !peer.is_inbound()
+                    && !self.bans.is_banned(peer.addr.ip())
+                    && peer.is_ready_for_connection_attempt(instant_now, chrono_now, &self.network)
                     && self.is_ready_for_connection_attempt_with_ip(&peer.addr.ip(), chrono_now)
             })
             .cloned()
@@ -663,7 +757,7 @@ impl AddressBook {
         let _guard = self.span.enter();
 
         self.by_addr
-            .descending_values()
+            .values()
             .filter(move |peer| peer.last_connection_state == state)
             .cloned()
     }
@@ -678,16 +772,32 @@ impl AddressBook {
         let _guard = self.span.enter();
 
         self.by_addr
-            .descending_values()
+            .values()
             .filter(move |peer| {
                 !peer.is_ready_for_connection_attempt(instant_now, chrono_now, &self.network)
             })
             .cloned()
     }
 
-    /// Returns banned IP addresses.
-    pub fn bans(&self) -> Arc<IndexMap<IpAddr, Instant>> {
-        self.bans_by_ip.clone()
+    /// Returns a snapshot of the banned peer groups.
+    pub fn bans(&self) -> BanList {
+        self.bans.clone()
+    }
+
+    /// Returns the misbehavior score for the peer group containing `addr`:
+    /// [`MAX_PEER_MISBEHAVIOR_SCORE`](constants::MAX_PEER_MISBEHAVIOR_SCORE) if
+    /// the group is banned, and `0` otherwise.
+    ///
+    /// Scores are not accumulated, so a group is either banned or unscored.
+    /// Bans apply per peer group — one IPv4 address, or one IPv6 `/64` subnet
+    /// — so every address in a group reports the same score. See
+    /// [`connection_limit_key`].
+    pub fn misbehavior_score(&self, addr: PeerSocketAddr) -> u32 {
+        if self.bans.is_banned(addr.ip()) {
+            constants::MAX_PEER_MISBEHAVIOR_SCORE
+        } else {
+            0
+        }
     }
 
     /// Returns the number of entries in this address book.
@@ -751,15 +861,20 @@ impl AddressBook {
         let _ = self.address_metrics_tx.send(m);
 
         // TODO: rename to address_book.[state_name]
-        metrics::gauge!("candidate_set.responded").set(m.responded as f64);
-        metrics::gauge!("candidate_set.gossiped").set(m.never_attempted_gossiped as f64);
-        metrics::gauge!("candidate_set.failed").set(m.failed as f64);
-        metrics::gauge!("candidate_set.pending").set(m.attempt_pending as f64);
+        let network = network_kind_label(&self.network);
+        metrics::gauge!("candidate_set.responded", "network" => network).set(m.responded as f64);
+        metrics::gauge!("candidate_set.gossiped", "network" => network)
+            .set(m.never_attempted_gossiped as f64);
+        metrics::gauge!("candidate_set.failed", "network" => network).set(m.failed as f64);
+        metrics::gauge!("candidate_set.pending", "network" => network)
+            .set(m.attempt_pending as f64);
 
         // TODO: rename to address_book.responded.recently_live
-        metrics::gauge!("candidate_set.recently_live").set(m.recently_live as f64);
+        metrics::gauge!("candidate_set.recently_live", "network" => network)
+            .set(m.recently_live as f64);
         // TODO: rename to address_book.responded.stopped_responding
-        metrics::gauge!("candidate_set.disconnected").set(m.recently_stopped_responding as f64);
+        metrics::gauge!("candidate_set.disconnected", "network" => network)
+            .set(m.recently_stopped_responding as f64);
 
         std::mem::drop(_guard);
         self.log_metrics(&m, instant_now);
@@ -814,7 +929,7 @@ impl AddressBookPeers for AddressBook {
         let _guard = self.span.enter();
 
         self.by_addr
-            .descending_values()
+            .values()
             .filter(|peer| peer.was_recently_live(now))
             .cloned()
             .collect()
@@ -826,6 +941,10 @@ impl AddressBookPeers for AddressBook {
             return false;
         }
         self.update(MetaAddr::new_initial_peer(peer)).is_some()
+    }
+
+    fn misbehavior_score(&self, addr: PeerSocketAddr) -> u32 {
+        AddressBook::misbehavior_score(self, addr)
     }
 }
 
@@ -841,6 +960,12 @@ impl AddressBookPeers for Arc<Mutex<AddressBook>> {
             .expect("panic in a previous thread that was holding the mutex")
             .add_peer(peer)
     }
+
+    fn misbehavior_score(&self, addr: PeerSocketAddr) -> u32 {
+        self.lock()
+            .expect("panic in a previous thread that was holding the mutex")
+            .misbehavior_score(addr)
+    }
 }
 
 impl Extend<MetaAddrChange> for AddressBook {
@@ -848,8 +973,15 @@ impl Extend<MetaAddrChange> for AddressBook {
     where
         T: IntoIterator<Item = MetaAddrChange>,
     {
+        let previous_len = self.by_addr.len();
+        let mut any_updated = false;
+
         for change in iter.into_iter() {
-            self.update(change);
+            any_updated |= self.update_without_metrics(change).is_some();
+        }
+
+        if any_updated || self.by_addr.len() != previous_len {
+            self.update_metrics(Instant::now(), Utc::now());
         }
     }
 }
@@ -868,6 +1000,7 @@ impl Clone for AddressBook {
 
         AddressBook {
             by_addr: self.by_addr.clone(),
+            self_addrs: self.self_addrs.clone(),
             local_listener: self.local_listener,
             network: self.network.clone(),
             addr_limit: self.addr_limit,
@@ -875,7 +1008,7 @@ impl Clone for AddressBook {
             address_metrics_tx,
             last_address_log: None,
             most_recent_by_ip: self.most_recent_by_ip.clone(),
-            bans_by_ip: self.bans_by_ip.clone(),
+            bans: self.bans.clone(),
         }
     }
 }

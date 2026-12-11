@@ -9,7 +9,7 @@ mod tests;
 use std::{collections::BTreeMap, io, sync::Arc};
 
 use serde_big_array::BigArray;
-pub use zcash_history::{V1, V2};
+pub use zcash_history::{V1, V2, V3};
 
 use crate::{
     block::{Block, ChainHistoryMmrRootHash},
@@ -19,14 +19,30 @@ use crate::{
     work::difficulty::U256,
 };
 
+/// The note commitment tree roots of a block, used to construct its chain-history leaf.
+///
+/// The roots are grouped in a named struct rather than passed as adjacent positional arguments so
+/// the Orchard and Ironwood roots — which reuse the same [`orchard::tree::Root`] type — cannot be
+/// silently swapped, which would corrupt the ZIP-221 chain-history commitment.
+#[derive(Clone, Copy)]
+pub struct BlockCommitmentTreeRoots<'a> {
+    /// The root of the block's Sapling note commitment tree.
+    pub sapling: &'a sapling::tree::Root,
+    /// The root of the block's Orchard note commitment tree.
+    pub orchard: &'a orchard::tree::Root,
+    /// The root of the block's Ironwood note commitment tree.
+    pub ironwood: &'a orchard::tree::Root,
+}
+
 /// A trait to represent a version of `Tree`.
 pub trait Version: zcash_history::Version {
     /// Convert a Block into the NodeData for this version.
+    ///
+    /// The Ironwood root in `roots` is ignored by all versions before V3 (NU6.3).
     fn block_to_history_node(
         block: Arc<Block>,
         network: &Network,
-        sapling_root: &sapling::tree::Root,
-        orchard_root: &orchard::tree::Root,
+        roots: BlockCommitmentTreeRoots,
     ) -> Self::NodeData;
 }
 
@@ -68,19 +84,30 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Create a leaf Entry for the given block, its network, and the root of its
-    /// note commitment trees.
+    /// Reconstructs an [`Entry`] from raw serialized bytes written by an earlier database
+    /// format, zero-padding (or truncating) to the current [`zcash_history::MAX_ENTRY_SIZE`].
     ///
-    /// `sapling_root` is the root of the Sapling note commitment tree of the block.
-    /// `orchard_root` is the root of the Orchard note commitment tree of the block;
-    ///  (ignored for V1 trees).
+    /// The on-disk width of an entry is `zcash_history::MAX_ENTRY_SIZE`, which grew when NU6.3
+    /// (Ironwood) added fields to `zcash_history::NodeData`. Earlier formats stored the same node
+    /// data in a narrower array with fewer trailing zero bytes, so copying the stored prefix into
+    /// a zeroed current-width array preserves the entry. This is only used by the finalized
+    /// state's backward-compatible history-tree deserialization; new entries are written at the
+    /// current width.
+    pub fn from_raw_bytes_padded(bytes: &[u8]) -> Self {
+        let mut inner = [0; zcash_history::MAX_ENTRY_SIZE];
+        let len = bytes.len().min(inner.len());
+        inner[..len].copy_from_slice(&bytes[..len]);
+        Entry { inner }
+    }
+
+    /// Create a leaf Entry for the given block, its network, and the roots of its
+    /// note commitment trees.
     fn new_leaf<V: Version>(
         block: Arc<Block>,
         network: &Network,
-        sapling_root: &sapling::tree::Root,
-        orchard_root: &orchard::tree::Root,
+        roots: BlockCommitmentTreeRoots,
     ) -> Self {
-        let node_data = V::block_to_history_node(block, network, sapling_root, orchard_root);
+        let node_data = V::block_to_history_node(block, network, roots);
         let inner_entry = zcash_history::Entry::<V>::new_leaf(node_data);
         let mut entry = Entry {
             inner: [0; zcash_history::MAX_ENTRY_SIZE],
@@ -160,21 +187,18 @@ where
 
     /// Create a single-node MMR tree for the given block.
     ///
-    /// `sapling_root` is the root of the Sapling note commitment tree of the block.
-    /// `orchard_root` is the root of the Orchard note commitment tree of the block;
-    ///  (ignored for V1 trees).
+    /// The Ironwood root in `roots` is ignored for V1/V2 trees.
     #[allow(clippy::unwrap_in_result)]
     pub fn new_from_block(
         network: &Network,
         block: Arc<Block>,
-        sapling_root: &sapling::tree::Root,
-        orchard_root: &orchard::tree::Root,
+        roots: BlockCommitmentTreeRoots,
     ) -> Result<(Self, Entry), io::Error> {
         let height = block
             .coinbase_height()
             .expect("block must have coinbase height during contextual verification");
         let network_upgrade = NetworkUpgrade::current(network, height);
-        let entry0 = Entry::new_leaf::<V>(block, network, sapling_root, orchard_root);
+        let entry0 = Entry::new_leaf::<V>(block, network, roots);
         let mut peaks = BTreeMap::new();
         peaks.insert(0u32, entry0);
         Ok((
@@ -187,9 +211,7 @@ where
 
     /// Append a new block to the tree, as a new leaf.
     ///
-    /// `sapling_root` is the root of the Sapling note commitment tree of the block.
-    /// `orchard_root` is the root of the Orchard note commitment tree of the block;
-    ///  (ignored for V1 trees).
+    /// The Ironwood root in `roots` is ignored for V1/V2 trees.
     ///
     /// Returns a vector of nodes added to the tree (leaf + internal nodes).
     ///
@@ -201,8 +223,7 @@ where
     pub fn append_leaf(
         &mut self,
         block: Arc<Block>,
-        sapling_root: &sapling::tree::Root,
-        orchard_root: &orchard::tree::Root,
+        roots: BlockCommitmentTreeRoots,
     ) -> Result<Vec<Entry>, zcash_history::Error> {
         let height = block
             .coinbase_height()
@@ -216,7 +237,7 @@ where
             self.network_upgrade
         );
 
-        let node_data = V::block_to_history_node(block, &self.network, sapling_root, orchard_root);
+        let node_data = V::block_to_history_node(block, &self.network, roots);
         let appended = self.inner.append_leaf(node_data)?;
 
         let mut new_nodes = Vec::new();
@@ -264,14 +285,13 @@ impl<V: zcash_history::Version> std::fmt::Debug for Tree<V> {
 impl Version for zcash_history::V1 {
     /// Convert a Block into a V1::NodeData used in the MMR tree.
     ///
-    /// `sapling_root` is the root of the Sapling note commitment tree of the block.
-    /// `orchard_root` is ignored.
+    /// Only the Sapling root in `roots` is used; the Orchard and Ironwood roots are ignored.
     fn block_to_history_node(
         block: Arc<Block>,
         network: &Network,
-        sapling_root: &sapling::tree::Root,
-        _orchard_root: &orchard::tree::Root,
+        roots: BlockCommitmentTreeRoots,
     ) -> Self::NodeData {
+        let sapling_root = roots.sapling;
         let height = block
             .coinbase_height()
             .expect("block must have coinbase height during contextual verification");
@@ -313,7 +333,10 @@ impl Version for zcash_history::V1 {
             | NetworkUpgrade::Nu5
             | NetworkUpgrade::Nu6
             | NetworkUpgrade::Nu6_1
-            | NetworkUpgrade::Nu7 => {}
+            | NetworkUpgrade::Nu6_2
+            | NetworkUpgrade::Nu6_3
+            | NetworkUpgrade::Nu7
+            | NetworkUpgrade::Nu8 => {}
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => {}
         };
@@ -336,19 +359,17 @@ impl Version for zcash_history::V1 {
 }
 
 impl Version for V2 {
-    /// Convert a Block into a V1::NodeData used in the MMR tree.
+    /// Convert a Block into a V2::NodeData used in the MMR tree.
     ///
-    /// `sapling_root` is the root of the Sapling note commitment tree of the block.
-    /// `orchard_root` is the root of the Orchard note commitment tree of the block.
+    /// The Sapling and Orchard roots in `roots` are used; the Ironwood root is ignored.
     fn block_to_history_node(
         block: Arc<Block>,
         network: &Network,
-        sapling_root: &sapling::tree::Root,
-        orchard_root: &orchard::tree::Root,
+        roots: BlockCommitmentTreeRoots,
     ) -> Self::NodeData {
         let orchard_tx_count = block.orchard_transactions_count();
-        let node_data_v1 = V1::block_to_history_node(block, network, sapling_root, orchard_root);
-        let orchard_root: [u8; 32] = orchard_root.into();
+        let node_data_v1 = V1::block_to_history_node(block, network, roots);
+        let orchard_root: [u8; 32] = roots.orchard.into();
         Self::NodeData {
             v1: node_data_v1,
             start_orchard_root: orchard_root,
@@ -358,12 +379,36 @@ impl Version for V2 {
     }
 }
 
+impl Version for V3 {
+    /// Convert a Block into a V3::NodeData used in the MMR tree (NU6.3 onward).
+    ///
+    /// Extends the V2 node data with the Ironwood note commitment tree root and the count of
+    /// transactions containing an Ironwood bundle.
+    fn block_to_history_node(
+        block: Arc<Block>,
+        network: &Network,
+        roots: BlockCommitmentTreeRoots,
+    ) -> Self::NodeData {
+        let ironwood_tx_count = block.ironwood_transactions_count();
+        let node_data_v2 = V2::block_to_history_node(block, network, roots);
+        let ironwood_root: [u8; 32] = roots.ironwood.into();
+        Self::NodeData {
+            v2: node_data_v2,
+            start_ironwood_root: ironwood_root,
+            end_ironwood_root: ironwood_root,
+            ironwood_tx: ironwood_tx_count,
+        }
+    }
+}
+
 /// The inner data of a node in the history tree.
 pub enum HistoryNodeData {
     /// A pre-Orchard node.
     PreOrchard(<zcash_history::V1 as zcash_history::Version>::NodeData),
-    /// An Orchard-onward node.
+    /// An Orchard-onward node (NU5 to pre-NU6.3).
     OrchardOnward(<zcash_history::V2 as zcash_history::Version>::NodeData),
+    /// An Ironwood-onward node (NU6.3 onward).
+    IronwoodOnward(<zcash_history::V3 as zcash_history::Version>::NodeData),
 }
 
 pub trait ExtractNodeData: zcash_history::Version {
@@ -420,6 +465,28 @@ impl ExtractNodeData for V2 {
     }
 }
 
+impl ExtractNodeData for V3 {
+    fn node_data_from_entry(
+        network: &Network,
+        network_upgrade: NetworkUpgrade,
+        entry: &Entry,
+    ) -> <V3 as zcash_history::Version>::NodeData {
+        Tree::<V3>::new_from_cache(
+            network,
+            network_upgrade,
+            1,
+            &BTreeMap::from([(0u32, entry.clone())]),
+            &BTreeMap::new(),
+        )
+        .expect("peaks is not empty")
+        .root_node_data()
+    }
+
+    fn wrap(data: <V3 as zcash_history::Version>::NodeData) -> HistoryNodeData {
+        HistoryNodeData::IronwoodOnward(data)
+    }
+}
+
 impl HistoryNodeData {
     /// Convert an Entry into HistoryNodeData.
     ///
@@ -445,9 +512,23 @@ impl HistoryNodeData {
                 Some(V1::wrap(data))
             }
 
-            _ => {
+            NetworkUpgrade::Nu5
+            | NetworkUpgrade::Nu6
+            | NetworkUpgrade::Nu6_1
+            | NetworkUpgrade::Nu6_2 => {
                 let data = V2::node_data_from_entry(network, network_upgrade, entry);
                 Some(V2::wrap(data))
+            }
+
+            NetworkUpgrade::Nu6_3 | NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => {
+                let data = V3::node_data_from_entry(network, network_upgrade, entry);
+                Some(V3::wrap(data))
+            }
+
+            #[cfg(zcash_unstable = "zfuture")]
+            NetworkUpgrade::ZFuture => {
+                let data = V3::node_data_from_entry(network, network_upgrade, entry);
+                Some(V3::wrap(data))
             }
         }
     }
@@ -457,6 +538,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.subtree_commitment,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.subtree_commitment,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.subtree_commitment,
         }
     }
 
@@ -465,6 +547,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.consensus_branch_id,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.consensus_branch_id,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.consensus_branch_id,
         }
     }
 
@@ -473,6 +556,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.start_height,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.start_height,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.start_height,
         }
     }
 
@@ -481,6 +565,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.end_height,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.end_height,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.end_height,
         }
     }
 
@@ -489,6 +574,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.start_target,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.start_target,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.start_target,
         }
     }
 
@@ -497,6 +583,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.end_target,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.end_target,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.end_target,
         }
     }
 
@@ -505,6 +592,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.start_time,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.start_time,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.start_time,
         }
     }
 
@@ -513,6 +601,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.end_time,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.end_time,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.end_time,
         }
     }
 
@@ -521,6 +610,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.start_sapling_root,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.start_sapling_root,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.start_sapling_root,
         }
     }
 
@@ -529,6 +619,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.end_sapling_root,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.end_sapling_root,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.end_sapling_root,
         }
     }
 
@@ -537,6 +628,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(_) => [0u8; 32],
             HistoryNodeData::OrchardOnward(v2) => v2.start_orchard_root,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.start_orchard_root,
         }
     }
 
@@ -545,6 +637,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(_) => [0u8; 32],
             HistoryNodeData::OrchardOnward(v2) => v2.end_orchard_root,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.end_orchard_root,
         }
     }
 
@@ -553,6 +646,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => v1.sapling_tx,
             HistoryNodeData::OrchardOnward(v2) => v2.v1.sapling_tx,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.v1.sapling_tx,
         }
     }
 
@@ -561,6 +655,7 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(_) => 0,
             HistoryNodeData::OrchardOnward(v2) => v2.orchard_tx,
+            HistoryNodeData::IronwoodOnward(v3) => v3.v2.orchard_tx,
         }
     }
 
@@ -569,6 +664,31 @@ impl HistoryNodeData {
         match self {
             HistoryNodeData::PreOrchard(v1) => U256(v1.subtree_total_work.0),
             HistoryNodeData::OrchardOnward(v2) => U256(v2.v1.subtree_total_work.0),
+            HistoryNodeData::IronwoodOnward(v3) => U256(v3.v2.v1.subtree_total_work.0),
+        }
+    }
+
+    /// Return the start ironwood root of this history node.
+    pub fn start_ironwood_root(&self) -> [u8; 32] {
+        match self {
+            HistoryNodeData::PreOrchard(_) | HistoryNodeData::OrchardOnward(_) => [0u8; 32],
+            HistoryNodeData::IronwoodOnward(v3) => v3.start_ironwood_root,
+        }
+    }
+
+    /// Return the end ironwood root of this history node.
+    pub fn end_ironwood_root(&self) -> [u8; 32] {
+        match self {
+            HistoryNodeData::PreOrchard(_) | HistoryNodeData::OrchardOnward(_) => [0u8; 32],
+            HistoryNodeData::IronwoodOnward(v3) => v3.end_ironwood_root,
+        }
+    }
+
+    /// Return the number of ironwood transactions of this history node.
+    pub fn ironwood_tx(&self) -> u64 {
+        match self {
+            HistoryNodeData::PreOrchard(_) | HistoryNodeData::OrchardOnward(_) => 0,
+            HistoryNodeData::IronwoodOnward(v3) => v3.ironwood_tx,
         }
     }
 }

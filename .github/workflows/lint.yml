@@ -2,32 +2,25 @@ name: Lint
 
 on:
   pull_request:
-    branches: [main]
-    paths:
-      - "**/*.rs"
-      - "**/Cargo.toml"
-      - "**/Cargo.lock"
-      - clippy.toml
-      - .cargo/config.toml
-      - .github/workflows/lint.yml
-      - supply-chain/**
-
+    branches: [main, next]
+    # `edited` covers a pull request retargeted to `next`, whose required checks must
+    # be evaluated against `next` rather than kept from a run against `main`.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
-    paths:
-      - "**/*.rs"
-      - "**/Cargo.toml"
-      - "**/Cargo.lock"
-      - clippy.toml
-      - .cargo/config.toml
-      - .github/workflows/lint.yml
-      - supply-chain/**
+  merge_group:
+    types: [checks_requested]
 
 # Ensures that only one workflow task will run at a time. Previous builds, if
 # already in process, will get cancelled. Only the latest commit will be allowed
-# to run, cancelling any workflows in between
+# to run, cancelling any workflows in between. Edits to pull requests into `main`
+# get a group of their own, so they cannot cancel the run for the latest commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}${{
+      github.event.action == 'edited' && github.base_ref != 'next' &&
+      format('-ignored-edit-{0}', github.run_id) || ''
+    }}
   cancel-in-progress: true
 
 permissions:
@@ -38,17 +31,38 @@ env:
   CLICOLOR: 1
 
 jobs:
+  changes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      # Edits report the checks as skipped for `main`, whose merge queue reruns them.
+      # `next` has no queue, so edits there, such as a retarget, rerun the filter.
+      lint: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.lint || 'true' }}
+      hadolint: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.hadolint || 'true' }}
+      shellcheck: ${{ github.event.action == 'edited' && github.base_ref != 'next' && 'false' || steps.filter.outputs.shellcheck || 'true' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
+        id: filter
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          filters: .github/path-filters.yml
+
   clippy:
-    name: clippy ${{ matrix.rust-version }} / ${{ matrix.type }}
+    name: clippy stable 1.100.0 / ${{ matrix.type }}
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     permissions:
-      id-token: write
+      contents: read
       statuses: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        rust-version: [stable, beta]
         type: [release, tests]
         include:
           - type: release
@@ -62,28 +76,42 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           components: clippy
-          toolchain: ${{ matrix.rust-version }}
+          toolchain: 1.100.0
+          # Both matrix legs build the same workspace, so they share one cache.
+          cache-shared-key: clippy
           cache-on-failure: true
+          # Restore on every ref, but only write from main. Actions caches are
+          # branch-scoped, so a cache written by a PR can never be read by any
+          # other branch, yet it still consumes the repo-wide cache allowance
+          # and can evict main's caches - the only ones PRs can restore from.
+          # The `tests` leg seeds it, because its feature set is a superset.
+          # See "Rust build caching" in .github/workflows/README.md.
+          cache-save-if: ${{ github.ref == 'refs/heads/main' && matrix.type == 'tests' }}
       - uses: ./.github/actions/setup-zebra-build
       - name: Run clippy
         run: cargo clippy ${{ matrix.args }} --features "${{ matrix.features }}"
 
   crate-checks:
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     permissions:
+      contents: read
       statuses: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
           cache-on-failure: true
-      - uses: taiki-e/install-action@055f5df8c3f65ea01cd41e9dc855becd88953486 #v2.75.18
+          # Only main writes caches, see the clippy job above.
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
         with:
           tool: cargo-hack
       - uses: ./.github/actions/setup-zebra-build
@@ -91,10 +119,12 @@ jobs:
 
   msrv:
     name: MSRV
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     permissions:
-      id-token: write
+      contents: read
       statuses: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       matrix:
@@ -104,135 +134,86 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          toolchain: 1.91 # MSRV
+          toolchain: 1.91.0 # MSRV
+          # Cargo before 1.97 ignores the action's `build-warnings`, so deny warnings with RUSTFLAGS.
+          rustflags: -D warnings
           cache-on-failure: true
+          # Only main writes caches, see the clippy job above.
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-zebra-build
-      - run: cargo build --bin "${{ matrix.binary }}" --workspace
-
-  docs:
-    name: docs
-    permissions:
-      statuses: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
-        with:
-          toolchain: nightly
-          cache-on-failure: true
-      - uses: ./.github/actions/setup-zebra-build
-      - run: cargo doc --no-deps --workspace --all-features --document-private-items --target-dir "$(pwd)"/target/internal
-        env:
-          # Keep in sync with ./book.yml:jobs.build
-          # The -A and -W settings must be the same as the `rustdocflags` in:
-          # https://github.com/ZcashFoundation/zebra/blob/main/.cargo/config.toml#L87
-          RUSTDOCFLAGS: --html-in-header katex-header.html -A rustdoc::private_intra_doc_links -D warnings
+      - run: cargo build --bin "${{ matrix.binary }}" --package zebrad
 
   fmt:
     name: fmt
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     permissions:
+      contents: read
       statuses: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          toolchain: nightly
+          toolchain: 1.100.0
           components: rustfmt
+          # `cargo fmt` builds nothing, so a cache here only consumes quota.
+          cache: false
       - name: Run fmt
         run: cargo fmt --all -- --check
 
-  unused-deps:
-    name: unused-deps
-    permissions:
-      id-token: write
-      statuses: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
-        with:
-          toolchain: nightly
-          cache-on-failure: true
-      - uses: taiki-e/install-action@055f5df8c3f65ea01cd41e9dc855becd88953486 #v2.75.18
-        with:
-          tool: cargo-udeps
-      - uses: ./.github/actions/setup-zebra-build
-      - run: cargo udeps --workspace --all-targets --all-features --locked
-
   no-test-deps:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          toolchain: stable
-          cache-on-failure: true
+          toolchain: 1.100.0
+          # `cargo tree` builds nothing, so a cache here only consumes quota.
+          cache: false
       - name: Ensure no arbitrary or proptest dependency on default build
         run: cargo tree --package zebrad -e=features,no-dev | grep -Eq "arbitrary|proptest" && exit 1 || exit 0
 
-  # Checks that selected rates can compile with power set of features
-  features:
-    name: features
-    permissions:
-      id-token: write
-      statuses: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
-        with:
-          toolchain: nightly
-          cache-on-failure: true
-      - name: cargo install cargo-hack
-        uses: taiki-e/install-action@055f5df8c3f65ea01cd41e9dc855becd88953486 #v2.75.18
-        with:
-          tool: cargo-hack
-      - uses: ./.github/actions/setup-zebra-build
-      - run: cargo hack check --all
-        env:
-          RUSTFLAGS: -D warnings
-
   check-cargo-lock:
     name: check-cargo-lock
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     permissions:
-      id-token: write
+      contents: read
       statuses: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
         with:
-          toolchain: stable
+          toolchain: 1.100.0
           cache-on-failure: true
+          # Only main writes caches, see the clippy job above.
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-zebra-build
       - run: cargo check --locked --all-features --all-targets
 
   deny:
     name: Check deny ${{ matrix.checks }} ${{ matrix.features }}
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     permissions:
+      contents: read
       statuses: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     strategy:
       matrix:
         checks:
@@ -256,11 +237,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
-        with:
-          cache-on-failure: true
       - name: Check ${{ matrix.checks }} with features ${{ matrix.features }}
-        uses: EmbarkStudios/cargo-deny-action@3fd3802e88374d3fe9159b834c7714ec57d6c979 #v2.0.15
+        uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1 #v2.0.18
         with:
           # --all-features spuriously activates openssl, but we want to ban that dependency in
           # all of zebrad's production features for security reasons. But the --all-features job is
@@ -269,44 +247,82 @@ jobs:
           command: check ${{ matrix.checks }} ${{ matrix.features == '--all-features' && '--allow banned' || '--allow unmatched-skip-root' }}
           arguments: --workspace ${{ matrix.features }}
 
-  vet:
-    name: cargo-vet check
+  hadolint:
+    name: hadolint
+    needs: changes
+    if: needs.changes.outputs.hadolint == 'true'
     permissions:
-      statuses: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+      contents: read
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: actions-rust-lang/setup-rust-toolchain@2b1f5e9b395427c92ee4e3331786ca3c37afe2d7 #v1.16.0
+      - name: Run hadolint
+        uses: hadolint/hadolint-action@2332a7b74a6de0dda2e2221d575162eba76ba5e5 # v3.3.0
         with:
-          cache-on-failure: true
-      - name: Install cargo-vet
-        uses: taiki-e/install-action@055f5df8c3f65ea01cd41e9dc855becd88953486 #v2.75.18
-        with:
-          tool: cargo-vet
-      - name: Run cargo-vet check
-        run: cargo vet check
+          dockerfile: docker/Dockerfile
+          failure-threshold: warning
 
-  lint-success:
-    name: lint success
-    runs-on: ubuntu-latest
+  shellcheck:
+    name: shellcheck
+    needs: changes
+    if: needs.changes.outputs.shellcheck == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # shellcheck is preinstalled on the ubuntu-26.04 runner image.
+      - name: Run shellcheck
+        run: |
+          find . -type f -name '*.sh' \
+            -not -path './target/*' \
+            -print0 | xargs -0 -r shellcheck --color=always
+      - name: Test release changelog validator
+        run: .github/scripts/test-validate-release-changelogs.sh
+      - name: Test release version planner
+        run: .github/scripts/test-plan-release-versions.sh
+      - name: Test release readiness check
+        run: .github/scripts/test-check-release-readiness.sh
+      # Builds a throwaway cargo workspace, so it needs the runner image's cargo.
+      - name: Test PR changelog validator
+        run: .github/scripts/test-validate-pr-changelogs.sh
+      - name: Test checkpoint artifact merging
+        run: .github/scripts/test-merge-checkpoint-artifact.sh
+      # No `args`, so this only installs changie and puts it on PATH, which is
+      # what the test needs. Pinned to the version release.yml batches with.
+      - uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
+        with:
+          version: v1.25.2
+      - name: Test release changelog batching
+        run: .github/scripts/test-batch-release-changelogs.sh
+      # Builds a throwaway cargo workspace, so it also needs the runner image's cargo.
+      - name: Test release plan application
+        run: .github/scripts/test-apply-release-plan.sh
+
+  lint:
+    runs-on: ubuntu-26.04
     if: always()
     needs:
+      - changes
       - clippy
       - crate-checks
-      - docs
+      - msrv
       - fmt
-      - unused-deps
       - check-cargo-lock
       - no-test-deps
-      - features
       - deny
-      - vet
+      - hadolint
+      - shellcheck
     timeout-minutes: 30
     steps:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe #v1.2.2
         with:
           jobs: ${{ toJSON(needs) }}
+          allowed-skips: clippy, crate-checks, msrv, fmt, check-cargo-lock, no-test-deps, deny, hadolint, shellcheck

@@ -43,6 +43,125 @@ There are two ways to commit blocks to Zebra's state on Regtest:
 - Using the `getblocktemplate` and `submitblock` RPC methods directly
 - Using Zebra's experimental `internal-miner` feature
 
+### Testing NU7 reissuance
+
+Use a fresh test chain and replace the activation-height section above with:
+
+```toml
+[network.testnet_parameters]
+initial_nsm_value_balance = 100000000
+nsm_reissuance_height = 12
+
+[network.testnet_parameters.activation_heights]
+Canopy = 1
+NU5 = 2
+NU7 = 9
+```
+
+The reissuance height must be at least 1, no earlier than NU7 activation, and less
+than 2^31. Omitting it uses ZIP 237's scheduled-issuance crossover, which short
+Regtest schedules usually never reach, so set it explicitly to test reissuance.
+These are example consensus parameters, not public Mainnet or Testnet activation
+heights.
+
+At NU7 activation, the NSM reserve receives the explicitly configured initial
+balance in zatoshis; it is not derived from historical issued supply. From that
+block onward, 60% of aggregate transaction fees, rounded down, also enters the
+reserve. The reserve is excluded from issued supply.
+
+Starting at the configured deployment height, mining templates and
+`getblocksubsidy` include the additional subsidy calculated from the parent
+block's reserve. `getblocksubsidy` rejects a future reissuance height whose parent
+block is not yet in the best chain.
+
+Database format v30 adds the Future Dev and Legal Defense Fund Lockbox balance.
+Zebra reuses compatible v29 state and reads older records with a zero lockbox
+balance. Legacy coin records keep their v29 bytes, and a v29 reader cannot
+read the post-quantum coins that v30 writes after NU8 activates. Stop the writer and readers, keep a v29 backup outside the cache for
+rollback, and upgrade direct database readers along with the node. Start the
+writer first so it can move the network directory to `state/v30`.
+See [Upgrading the State Database](../dev/state-db-upgrades.md#upgrading-the-state-database)
+for the cache upgrade path from earlier versions.
+
+Format reuse does not fix old custom-network accounting: existing state with
+nonzero genesis transparent outputs must still be rebuilt, including experimental
+v29 state created with the old accounting. Rebuild custom state if consensus
+parameters change for blocks already in the cache.
+
+### Testing compact block relay
+
+Compact block relay is off by default. To try it between two Zebra nodes, set
+this option on both of them:
+
+```toml
+[network]
+compact_block_relay = true
+```
+
+Nodes with the option advertise the service bit that the [draft Compact Block
+Relay ZIP](https://github.com/zcash/zips/pull/1429) assigns, and use compact
+relay only on connections where both peers advertise it. Other peers keep
+ordinary inventory announcements and full blocks.
+
+On those connections, each peer asks for compact announcements with
+`sendcmpct`, and a newly committed block is announced as a `cmpctblock`: the
+complete header, a nonce, six-byte SipHash-2-4 short IDs, and the coinbase
+transaction. Short IDs cover the transaction ID and authorizing data digest of
+v5 and later transactions, and the transaction ID of earlier versions. Blocks
+before NU5 are announced in the same way, but the receiver always downloads
+them in full.
+
+The receiver rebuilds the block from its verified mempool, then asks once for
+any missing transactions with `getblocktxn`. A short ID collision, a commitment
+mismatch, an unknown parent, or a two-second recovery timeout makes it download
+the full block instead, without penalising the announcing peer. Announced
+blocks are kept for 15 seconds to answer up to two recovery requests, within a
+block-sized byte budget, and the number of retained blocks is bounded across all
+peers.
+Every rebuilt block is verified like any other block. Coinbase-only blocks are
+announced as ordinary inventory, because the compact encoding would not save
+any bytes.
+
+The ZIP lets a peer that advertises the service bit relay a block before it has
+validated it, once the block passes the ZIP's early relay checks. Zebra only
+announces blocks that it has committed, but it accepts these blocks from its
+peers, rebuilt or in full. When a block from a peer that negotiated compact
+block relay passes the early relay checks as a child of Zebra's best tip, and
+then fails later validation, such as a transaction, signature operation, miner
+fee or contextual check, Zebra rejects the block without penalising the peer,
+as the ZIP's peer misbehaviour rules require. Zebra checks the block while it
+verifies it, if the block's parent is the best tip. If the block fails before
+its parent is the best tip, Zebra waits up to 30 seconds for the parent. Zebra
+then ignores the rejected block's hash, whether a peer announces it or Zebra
+finds it while syncing, instead of downloading and verifying the block again.
+
+A peer gets at most one unpenalised later failure per parent block for the
+blocks that it announces, and one for the blocks that Zebra downloads from it
+while syncing. Any other later failure from that peer on the same parent is
+penalised as it would be without compact block relay. Peers are grouped as they
+are for bans, so an IPv4 address, or an IPv6 `/64`, counts as one peer. On
+networks with a minimum difficulty rule, like Testnet, the early relay checks
+can cost very little proof of work, so this limits the invalid blocks that a
+peer can make Zebra verify without being penalised. Valid blocks don't fail
+later validation, so they never use the allowance.
+
+Zebra still penalises the peer for a block that fails the early relay checks,
+or whose parent doesn't become Zebra's best tip in that time, because Zebra
+only checks these blocks against its best tip. The ZIP says that a node must
+not penalise the peer when it doesn't have the parent's chain history. But
+without it, a node can't check the block's difficulty, so a peer could send
+blocks that pass the other checks with much less proof of work. Blocks from
+peers that didn't negotiate compact block relay are penalised as before.
+
+Only the connection that received an announcement can rebuild its block. So
+when a peer that negotiated compact block relay announces a block, that peer is
+asked for the block first, if it is ready. If it is busy, or the download is a
+retry, another peer is asked for the full block. Announcements from other peers
+are routed as they are without compact block relay. The
+`zebra.net.compact_block.admitted` metric counts the announcements that a node
+kept, and `zebra.net.compact_block.rebuilt` counts the blocks that it rebuilt
+from them.
+
 ### Using Zebra's Internal Miner
 
 Zebra can mine blocks on the Regtest network when compiled with the experimental `internal-miner` compilation feature and configured to enable to internal miner.

@@ -2,9 +2,9 @@
 
 ---
 
-[![Unit Tests](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-unit.yml/badge.svg)](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-unit.yml)
+[![Tests](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-unit.yml/badge.svg)](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-unit.yml)
 [![Lint](https://github.com/ZcashFoundation/zebra/actions/workflows/lint.yml/badge.svg)](https://github.com/ZcashFoundation/zebra/actions/workflows/lint.yml)
-[![Integration Tests (GCP)](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml/badge.svg)](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-ci-integration-tests-gcp.yml)
+[![End-to-End Tests](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml/badge.svg)](https://github.com/ZcashFoundation/zebra/actions/workflows/tests-e2e.yml)
 [![codecov](https://codecov.io/gh/ZcashFoundation/zebra/branch/main/graph/badge.svg)](https://codecov.io/gh/ZcashFoundation/zebra)
 [![Build docs](https://github.com/ZcashFoundation/zebra/actions/workflows/book.yml/badge.svg)](https://github.com/ZcashFoundation/zebra/actions/workflows/book.yml)
 [![Deploy Nodes (GCP)](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-deploy-nodes-gcp.yml/badge.svg)](https://github.com/ZcashFoundation/zebra/actions/workflows/zfnd-deploy-nodes-gcp.yml)
@@ -79,8 +79,22 @@ compiler. Below are quick summaries for installing these dependencies.
 sudo pacman -S rust clang protobuf
 ```
 
-Note that the package `clang` includes `libclang` as well. The GCC version on
-Arch Linux has a broken build script in a `rocksdb` dependency. A workaround is:
+Note that the package `clang` includes `libclang` as well. If you hit a
+compiling failure in `rocksdb`, see the [GCC 15 workaround](#gcc-15-workaround)
+below.
+
+</details>
+
+<details><summary>
+
+#### GCC 15 workaround
+
+</summary>
+
+GCC 15, which is the default on many recent distros like Arch Linux and Ubuntu
+25 onwards, introduces a compiling failure in the version of the `rocksdb`
+dependency used by Zebra. A workaround is running the following before
+installing Zebra:
 
 ```sh
 export CXXFLAGS="$CXXFLAGS -include cstdint"
@@ -88,7 +102,26 @@ export CXXFLAGS="$CXXFLAGS -include cstdint"
 
 </details>
 
-Once you have the dependencies in place, you can install Zebra with:
+On `x86_64` or `aarch64` Linux (glibc 2.34+), you can skip the build dependencies
+and use a pre-built binary. Most
+[GitHub releases](https://github.com/ZcashFoundation/zebra/releases) from v6.0.0
+on attach `zebrad` archives, a checksum file signed with Cosign, and a Sigstore
+build-provenance attestation for each archive. To check the signature and the
+attestation before you run `zebrad`, download and verify the archive as
+described in [Pre-built
+binaries](https://zebra.zfnd.org/user/install.html#pre-built-binaries).
+
+You can also install a release binary with
+[`cargo binstall`](https://github.com/cargo-bins/cargo-binstall). It downloads the
+binary from the GitHub release, but it does not check the signature or the
+attestation:
+
+```sh
+cargo binstall zebrad
+```
+
+Otherwise, once you have the dependencies in place, you can build and install
+Zebra from source with:
 
 ```sh
 cargo install --locked zebrad
@@ -97,7 +130,7 @@ cargo install --locked zebrad
 Alternatively, you can install it from GitHub:
 
 ```sh
-cargo install --git https://github.com/ZcashFoundation/zebra --tag v4.4.1 zebrad
+cargo install --git https://github.com/ZcashFoundation/zebra --tag v6.0.0 zebrad
 ```
 
 You can start Zebra by running

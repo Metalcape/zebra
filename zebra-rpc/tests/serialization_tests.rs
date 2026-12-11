@@ -8,7 +8,7 @@
 
 mod vectors;
 
-use std::{io::Cursor, ops::Deref};
+use std::io::Cursor;
 
 use vectors::{
     GET_BLOCKCHAIN_INFO_RESPONSE, GET_BLOCK_RESPONSE_1, GET_BLOCK_RESPONSE_2,
@@ -23,16 +23,16 @@ use zebra_rpc::client::zebra_chain::{
     work::difficulty::{CompactDifficulty, ExpandedDifficulty},
 };
 use zebra_rpc::client::{
-    BlockHeaderObject, BlockObject, BlockTemplateResponse, Commitments, DefaultRoots,
+    BlockHeaderObject, BlockObject, BlockTemplateResponse, Commitments, DefaultRoots, EndOfService,
     FundingStream, GetAddressBalanceRequest, GetAddressBalanceResponse, GetAddressTxIdsRequest,
     GetAddressUtxosResponse, GetAddressUtxosResponseObject, GetBlockHashResponse,
     GetBlockHeaderResponse, GetBlockHeightAndHashResponse, GetBlockResponse,
     GetBlockSubsidyResponse, GetBlockTemplateParameters, GetBlockTemplateRequestMode,
     GetBlockTemplateResponse, GetBlockTransaction, GetBlockTrees, GetBlockchainInfoBalance,
-    GetBlockchainInfoResponse, GetInfoResponse, GetMiningInfoResponse, GetNetworkInfoResponse,
-    GetPeerInfoResponse, GetRawMempoolResponse, GetRawTransactionResponse,
+    GetBlockchainInfoResponse, GetDeprecationInfoResponse, GetInfoResponse, GetMiningInfoResponse,
+    GetNetworkInfoResponse, GetPeerInfoResponse, GetRawMempoolResponse, GetRawTransactionResponse,
     GetSubtreesByIndexResponse, GetTreestateResponse, Hash, Input, JoinSplit, MempoolObject,
-    Orchard, OrchardAction, OrchardFlags, Output, PeerInfo, ScriptPubKey, ScriptSig,
+    Orchard, OrchardAction, OrchardFlags, Output, ScriptPubKey, ScriptSig,
     SendRawTransactionResponse, ShieldedOutput, ShieldedSpend, SubmitBlockErrorResponse,
     SubmitBlockResponse, SubtreeRpcData, TransactionObject, TransactionTemplate, Treestate, Utxo,
     ValidateAddressResponse, ZListUnifiedReceiversResponse, ZValidateAddressResponse,
@@ -93,6 +93,43 @@ fn test_get_info() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn test_get_deprecation_info() -> Result<(), Box<dyn std::error::Error>> {
+    // On Mainnet, the response contains an `end_of_service` object.
+    let json = r#"
+{
+  "end_of_service": {
+    "block_height": 3546440,
+    "estimated_time": 1769900000
+  }
+}"#;
+    let obj: GetDeprecationInfoResponse = serde_json::from_str(json)?;
+
+    let end_of_service = obj
+        .end_of_service()
+        .clone()
+        .expect("end_of_service is present in the JSON");
+    let block_height = end_of_service.block_height();
+    let estimated_time = end_of_service.estimated_time();
+
+    assert_eq!(block_height, 3546440);
+    assert_eq!(estimated_time, 1769900000);
+
+    let new_obj =
+        GetDeprecationInfoResponse::new(Some(EndOfService::new(block_height, estimated_time)));
+    assert_eq!(obj, new_obj);
+
+    // On other networks, the `end_of_service` object is omitted entirely.
+    let obj: GetDeprecationInfoResponse = serde_json::from_str("{}")?;
+    assert_eq!(*obj.end_of_service(), None);
+    assert_eq!(serde_json::to_string(&obj)?, "{}");
+
+    let new_obj = GetDeprecationInfoResponse::new(None);
+    assert_eq!(obj, new_obj);
+
+    Ok(())
+}
+
+#[test]
 fn test_get_blockchain_info() -> Result<(), Box<dyn std::error::Error>> {
     let json = GET_BLOCKCHAIN_INFO_RESPONSE;
     let obj: GetBlockchainInfoResponse = serde_json::from_str(json)?;
@@ -110,6 +147,14 @@ fn test_get_blockchain_info() -> Result<(), Box<dyn std::error::Error>> {
     let estimated_height = obj.estimated_height();
     let chain_supply = obj.chain_supply();
     let value_pools = obj.value_pools();
+    let nsm_value_balance = obj.nsm_value_balance();
+    let nsm = nsm_value_balance
+        .as_ref()
+        .expect("the response has `nsmValueBalance`");
+    assert_eq!(nsm.id(), "nsm");
+    assert_eq!(nsm.chain_value_zat().zatoshis(), 36_858_445_520);
+    assert!(nsm.monitored());
+    assert_eq!(nsm.value_delta_zat(), None);
     let upgrades = obj.upgrades();
     let consensus = obj.consensus();
 
@@ -120,6 +165,7 @@ fn test_get_blockchain_info() -> Result<(), Box<dyn std::error::Error>> {
         estimated_height,
         chain_supply.clone(),
         value_pools.clone(),
+        nsm_value_balance.clone(),
         upgrades.clone(),
         consensus,
         headers,
@@ -238,9 +284,11 @@ fn test_get_block_1() -> Result<(), Box<dyn std::error::Error>> {
         )
     });
     let value_pools = block.value_pools().clone();
+    let nsm_value_balance = block.nsm_value_balance().clone();
     let trees = block.trees();
     let trees_sapling = trees.sapling();
     let trees_orchard = trees.orchard();
+    let trees_ironwood = trees.ironwood();
     // We already tested that GetBlockHash is readable with `hash`, so we don't
     // bother unpacking it here
     let previous_block_hash = block.previous_block_hash();
@@ -271,7 +319,8 @@ fn test_get_block_1() -> Result<(), Box<dyn std::error::Error>> {
         difficulty,
         chain_supply,
         value_pools,
-        GetBlockTrees::new(trees_sapling, trees_orchard),
+        nsm_value_balance,
+        GetBlockTrees::new(trees_sapling, trees_orchard, trees_ironwood),
         previous_block_hash,
         next_block_hash,
     )));
@@ -322,6 +371,22 @@ fn test_get_block_2() -> Result<(), Box<dyn std::error::Error>> {
     let difficulty = block.difficulty();
     let chain_supply = block.chain_supply().clone();
     let value_pools = block.value_pools().clone();
+    let nsm_value_balance = block.nsm_value_balance().clone();
+    let nsm = nsm_value_balance
+        .as_ref()
+        .expect("the response has `nsmValueBalance`");
+    assert_eq!(nsm.id(), "nsm");
+    assert_eq!(nsm.chain_value_zat().zatoshis(), 36_845_945_520);
+    assert!(nsm.monitored());
+    assert_eq!(
+        nsm.value_delta_zat().map(|delta| delta.zatoshis()),
+        Some(-12_500_000)
+    );
+    assert_eq!(
+        nsm.value_delta().map(f64::from),
+        Some(-0.125),
+        "the change in ZEC parses as a signed amount"
+    );
     let trees = block.trees();
     let previous_block_hash = block.previous_block_hash();
     let next_block_hash = block.next_block_hash();
@@ -349,12 +414,40 @@ fn test_get_block_2() -> Result<(), Box<dyn std::error::Error>> {
         difficulty,
         chain_supply,
         value_pools,
+        nsm_value_balance,
         trees,
         previous_block_hash,
         next_block_hash,
     )));
 
     assert_eq!(obj, new_obj);
+
+    Ok(())
+}
+
+/// Responses from nodes that do not report `nsmValueBalance` parse with no NSM value balance.
+#[test]
+fn test_responses_without_nsm_value_balance() -> Result<(), Box<dyn std::error::Error>> {
+    let without_nsm_value_balance = |json: &str| -> Result<serde_json::Value, serde_json::Error> {
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        value
+            .as_object_mut()
+            .expect("the response is a JSON object")
+            .remove("nsmValueBalance")
+            .expect("the test vector has `nsmValueBalance`");
+        Ok(value)
+    };
+
+    let info: GetBlockchainInfoResponse =
+        serde_json::from_value(without_nsm_value_balance(GET_BLOCKCHAIN_INFO_RESPONSE)?)?;
+    assert_eq!(*info.nsm_value_balance(), None);
+
+    let GetBlockResponse::Object(block) =
+        serde_json::from_value(without_nsm_value_balance(GET_BLOCK_RESPONSE_2)?)?
+    else {
+        panic!("a verbose getblock response is an object");
+    };
+    assert_eq!(*block.nsm_value_balance(), None);
 
     Ok(())
 }
@@ -607,6 +700,7 @@ fn test_z_get_treestate() -> Result<(), Box<dyn std::error::Error>> {
         ))),
         Treestate::new(Commitments::new(sapling_final_root, sapling_final_state)),
         Treestate::new(Commitments::new(orchard_final_root, orchard_final_state)),
+        obj.ironwood().clone(),
     );
 
     assert_eq!(obj, new_obj);
@@ -663,6 +757,7 @@ fn test_get_raw_transaction_true() -> Result<(), Box<dyn std::error::Error>> {
     let hex = tx.hex().clone().as_ref().to_vec();
     let height = tx.height();
     let confirmations = tx.confirmations();
+    let fee = tx.fee();
     let inputs = tx
         .inputs()
         .iter()
@@ -679,6 +774,7 @@ fn test_get_raw_transaction_true() -> Result<(), Box<dyn std::error::Error>> {
                 value,
                 value_zat,
                 address,
+                prevout,
             } => {
                 let asm = script_sig.asm().clone();
                 let hex = script_sig.hex().as_raw_bytes().to_vec();
@@ -690,6 +786,7 @@ fn test_get_raw_transaction_true() -> Result<(), Box<dyn std::error::Error>> {
                     value: *value,
                     value_zat: *value_zat,
                     address: address.clone(),
+                    prevout: prevout.clone(),
                 }
             }
         })
@@ -830,6 +927,8 @@ fn test_get_raw_transaction_true() -> Result<(), Box<dyn std::error::Error>> {
             binding_sig,
         )
     });
+    // Ironwood reuses the Orchard-shaped `Orchard` object, so round-trip it by value.
+    let ironwood = tx.ironwood().clone();
     let binding_sig = tx.binding_sig();
     let joinsplit_pub_key = tx.joinsplit_pub_key();
     let joinsplit_sig = tx.joinsplit_sig();
@@ -853,6 +952,7 @@ fn test_get_raw_transaction_true() -> Result<(), Box<dyn std::error::Error>> {
         hex.into(),
         height,
         confirmations,
+        fee,
         inputs,
         outputs,
         shielded_spends,
@@ -862,6 +962,7 @@ fn test_get_raw_transaction_true() -> Result<(), Box<dyn std::error::Error>> {
         joinsplit_pub_key,
         joinsplit_sig,
         orchard,
+        ironwood,
         value_balance,
         value_balance_zat,
         size,
@@ -921,7 +1022,7 @@ fn test_get_address_utxos_chain_info_false() -> Result<(), Box<dyn std::error::E
         .iter()
         .map(|utxo| {
             // Address extractability was checked manually
-            let address = utxo.address().clone();
+            let address = utxo.address();
             // Hash extractability was checked in other test
             let txid = utxo.txid();
             let output_index = utxo.output_index().index();
@@ -932,7 +1033,7 @@ fn test_get_address_utxos_chain_info_false() -> Result<(), Box<dyn std::error::E
             let height = utxo.height();
 
             Utxo::new(
-                address,
+                address.clone(),
                 txid,
                 OutputIndex::from_index(output_index),
                 script,
@@ -979,7 +1080,7 @@ fn test_get_address_utxos_chain_info_true() -> Result<(), Box<dyn std::error::Er
             .iter()
             .map(|utxo| {
                 // Address extractability was checked manually
-                let address = utxo.address().clone();
+                let address = utxo.address();
                 // Hash extractability was checked in other test
                 let txid = utxo.txid();
                 let output_index = utxo.output_index().index();
@@ -990,7 +1091,7 @@ fn test_get_address_utxos_chain_info_true() -> Result<(), Box<dyn std::error::Er
                 let height = utxo.height();
 
                 Utxo::new(
-                    address,
+                    address.clone(),
                     txid,
                     OutputIndex::from_index(output_index),
                     script,
@@ -1260,26 +1361,35 @@ fn test_get_peer_info() -> Result<(), Box<dyn std::error::Error>> {
 [
   {
     "addr": "192.168.0.1:8233",
-    "inbound": false
+    "services": "0000000000000001",
+    "lastrecv": 1700000000,
+    "inbound": false,
+    "banscore": 0,
+    "subver": "/Zebra:2.1.0/",
+    "version": 170140,
+    "connection_state": "connected"
   },
   {
     "addr": "[2000:2000:2000:0000::]:8233",
-    "inbound": false
+    "services": "0000000000000001",
+    "lastrecv": 1700000000,
+    "inbound": false,
+    "banscore": 0,
+    "subver": "/zcashd:5.8.0/",
+    "version": 170100,
+    "connection_state": "connected"
   }
 ]
 "#;
     let obj: GetPeerInfoResponse = serde_json::from_str(json)?;
 
-    let addr0 = *obj[0].addr().deref();
-    let inbound0 = obj[0].inbound();
-    let addr1 = *obj[1].addr().deref();
-    let inbound1 = obj[1].inbound();
-
-    let new_obj = vec![
-        PeerInfo::new(addr0.into(), inbound0, None, None),
-        PeerInfo::new(addr1.into(), inbound1, None, None),
-    ];
-    assert_eq!(obj, new_obj);
+    assert_eq!(obj.len(), 2);
+    assert_eq!(obj[0].services().as_str(), "0000000000000001");
+    assert_eq!(obj[0].lastrecv(), 1700000000);
+    assert_eq!(obj[0].banscore(), 0);
+    assert_eq!(obj[0].subver().as_str(), "/Zebra:2.1.0/");
+    assert_eq!(obj[0].version(), 170140);
+    assert_eq!(obj[0].connection_state().as_str(), "connected");
 
     Ok(())
 }
@@ -1290,13 +1400,25 @@ fn test_get_peer_info_with_ping_values_serialization() -> Result<(), Box<dyn std
 [
   {
     "addr": "192.168.0.1:8233",
+    "services": "0000000000000001",
+    "lastrecv": 1700000000,
     "inbound": false,
+    "banscore": 0,
+    "subver": "/Zebra:2.1.0/",
+    "version": 170140,
+    "connection_state": "connected",
     "pingtime": 123,
     "pingwait": 45
   },
   {
     "addr": "[2000:2000:2000:0000::]:8233",
+    "services": "0000000000000001",
+    "lastrecv": 1700000000,
     "inbound": false,
+    "banscore": 0,
+    "subver": "/zcashd:5.8.0/",
+    "version": 170100,
+    "connection_state": "connected",
     "pingtime": 67,
     "pingwait": 89
   }
@@ -1304,21 +1426,11 @@ fn test_get_peer_info_with_ping_values_serialization() -> Result<(), Box<dyn std
 "#;
     let obj: GetPeerInfoResponse = serde_json::from_str(json)?;
 
-    let addr0 = *obj[0].addr().deref();
-    let inbound0 = obj[0].inbound();
-    let pingtime0 = obj[0].pingtime();
-    let pingwait0 = obj[0].pingwait();
-
-    let addr1 = *obj[1].addr().deref();
-    let inbound1 = obj[1].inbound();
-    let pingtime1 = obj[1].pingtime();
-    let pingwait1 = obj[1].pingwait();
-
-    let new_obj = vec![
-        PeerInfo::new(addr0.into(), inbound0, *pingtime0, *pingwait0),
-        PeerInfo::new(addr1.into(), inbound1, *pingtime1, *pingwait1),
-    ];
-    assert_eq!(obj, new_obj);
+    assert_eq!(obj.len(), 2);
+    assert_eq!(*obj[0].pingtime(), Some(123.0));
+    assert_eq!(*obj[0].pingwait(), Some(45.0));
+    assert_eq!(*obj[1].pingtime(), Some(67.0));
+    assert_eq!(*obj[1].pingwait(), Some(89.0));
 
     Ok(())
 }
@@ -1407,9 +1519,9 @@ fn test_get_block_subsidy() -> Result<(), Box<dyn std::error::Error>> {
             let specification = stream.specification().clone();
             let value = stream.value();
             let value_zat = stream.value_zat();
-            let address = stream.address().clone();
+            let address = stream.address();
 
-            FundingStream::new(recipient, specification, value, value_zat, address)
+            FundingStream::new(recipient, specification, value, value_zat, *address)
         })
         .collect::<Vec<_>>();
     let lockbox_streams = obj.lockbox_streams().clone();

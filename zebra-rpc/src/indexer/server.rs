@@ -1,6 +1,6 @@
 //! A tonic RPC server for Zebra's indexer API.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use tokio::task::JoinHandle;
 use tonic::transport::{server::TcpIncoming, Server};
@@ -10,6 +10,19 @@ use zebra_node_services::mempool::MempoolTxSubscriber;
 use zebra_state::ReadState;
 
 use crate::{indexer::indexer_server::IndexerServer, server::OPENED_RPC_ENDPOINT_MSG};
+
+/// Maximum concurrent HTTP/2 streams per connection.
+///
+/// The primary clients (Zaino and Zallet) each open 1-2 streams via
+/// `init_read_state_with_syncer`. 20 provides generous headroom while
+/// bounding resource usage from untrusted clients.
+const MAX_CONCURRENT_STREAMS: u32 = 20;
+
+/// Interval between HTTP/2 keepalive pings sent to detect dead connections.
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Timeout for HTTP/2 keepalive pings before the connection is closed.
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type ServerTask = JoinHandle<Result<(), BoxError>>;
 
@@ -56,13 +69,63 @@ where
 
     let server_task: JoinHandle<Result<(), BoxError>> = tokio::spawn(async move {
         Server::builder()
+            .max_concurrent_streams(Some(MAX_CONCURRENT_STREAMS))
+            .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
             .add_service(reflection_service)
             .add_service(IndexerServer::new(indexer_service))
-            .serve_with_incoming(TcpIncoming::from(tcp_listener))
+            .serve_with_incoming(tcp_incoming(tcp_listener))
             .await?;
 
         Ok(())
     });
 
     Ok((server_task, listen_addr))
+}
+
+/// Builds the incoming TCP stream for the indexer gRPC server with `TCP_NODELAY` enabled.
+fn tcp_incoming(tcp_listener: tokio::net::TcpListener) -> TcpIncoming {
+    TcpIncoming::from(tcp_listener).with_nodelay(Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
+
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_stream::StreamExt;
+
+    use super::tcp_incoming;
+
+    #[tokio::test]
+    async fn indexer_grpc_tcp_incoming_enables_nodelay() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("ephemeral loopback port is bindable");
+        let addr = listener
+            .local_addr()
+            .expect("bound listener always has a local address");
+        let mut incoming = tcp_incoming(listener);
+
+        let (client, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(TcpStream::connect(addr), incoming.next())
+        })
+        .await
+        .expect("loopback connect and accept complete within timeout");
+
+        let _client = client.expect("loopback connection to bound listener succeeds");
+        let stream = accepted
+            .expect("listener yields the accepted connection")
+            .expect("loopback accept succeeds");
+
+        assert!(
+            stream
+                .nodelay()
+                .expect("accepted TCP stream supports reading TCP_NODELAY"),
+            "indexer gRPC server must enable TCP_NODELAY on accepted sockets"
+        );
+    }
 }

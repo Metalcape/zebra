@@ -144,9 +144,43 @@ state against those checkpoints. This checks that the two codepaths produce the 
 
 [upgrades]: #upgrades
 
-For most state upgrades, we want to modify the database format of the existing database. If we
-change the major database version, every user needs to re-download and re-verify all the blocks,
-which can take days.
+For most state upgrades, we want to modify the database format of the existing database.
+Major version changes create a new cache and require a full resync unless a registered
+upgrade supports reusing the previous major version.
+
+Database format v30 adds the Future Dev and Legal Defense Fund Lockbox balance.
+When the v30 database is absent and the v29 state is inside `state.cache_dir`,
+the writer moves the v29 network directory into `state/v30`. Older records
+remain readable with zero in each missing pool. New writes use 64 bytes for the
+tip value pools and 68 bytes for per-height block info (four bytes of block size
+followed by the pools). Existing records need no rewrite or resync.
+
+v30 also stores the kind of each transparent coin in `utxo_by_out_loc`. A legacy row keeps its
+v29 bytes. A post-quantum (PQ) row is the coin's value with the top bit set, then its format,
+scheme and commitment. A legacy value is at most `MAX_MONEY`, so it never sets that bit. PQ rows
+only exist after NU8 activates, and a v29 reader panics if it reads one.
+
+The v30 format also indexes PQ coins by the lookup key of their lock: the format, scheme and
+commitment, 34 bytes in all. The `balance_by_pq_key` column family holds each key's balance row,
+and the key's location rows share `utxo_loc_by_transparent_addr_loc` and
+`tx_loc_by_transparent_addr_loc` with address rows. A reused v29 database has no PQ coins, so its
+PQ key index starts empty.
+
+A development build can have written a v30 cache before `balance_by_pq_key` was added. A read-only
+reader can't create the column family, so start the writer on that cache once before the readers.
+
+Stop Zebra and direct database readers before upgrading. Keep a v29 backup
+outside the active cache for rollback. Disabling `state.delete_old_database`
+only disables cleanup; the upgrade still moves the directory. Restore the backup
+to use a v29 writer again. To reuse a v28 cache, open it with a v29 writer first,
+let the upgrade finish, then stop that writer before opening it with v30.
+
+Upgrade direct readers, including Zallet's Zebra backend and Zaino's read-state
+backend, to a v30-compatible `zebra-state`. Start the writer before the readers.
+Only the writer performs the directory upgrade.
+Integration builds and their binary caches must identify the Zebra revision used
+by each direct reader as well as the writer, rather than matching only the
+downstream application's revision.
 
 ### Writing Blocks to the State
 
@@ -167,7 +201,7 @@ their first experience of Zebra.)
 When Zebra starts up and shuts down (and periodically in CI tests), we run checks on the state
 format. This makes sure that the two codepaths produce the same state on disk.
 
-To reduce code and testing complexity:
+Within a major format version, to reduce code and testing complexity:
 
 - when a previous Zebra version opens a newer state, the entire state is considered to have that lower version, and
 - when a newer Zebra version opens an older state, each required upgrade is run on the entire state.
@@ -180,17 +214,17 @@ Here are the goals of in-place upgrades:
 
 - avoid a full download and rebuild of the state
 - Zebra must be able to upgrade the format from previous minor or patch versions of its disk format
-  (Major disk format versions are breaking changes. They create a new empty state and re-sync the whole chain.)
+  (Major versions are breaking changes, but registered reusable major upgrades avoid a full resync.)
   - this is checked the first time CI runs on a PR with a new state version.
     After the first CI run, the cached state is marked as upgraded, so the upgrade doesn't run
     again. If CI fails on the first run, any cached states with that version should be deleted.
 - the upgrade and full sync formats must be identical
   - this is partially checked by the state validity checks for each upgrade (see above)
-- previous zebra versions should be able to load the new format
+- previous Zebra versions using the same major format should be able to load the new format
   - this is checked by other PRs running using the upgraded cached state, but only if a Rust PR
     runs after the new PR's CI finishes, but before it merges
 - best-effort loading of older supported states by newer Zebra versions
-- best-effort compatibility between newer states and older supported Zebra versions
+- best-effort compatibility between newer states and older supported Zebra versions using the same major format
 
 ### Design Constraints
 
@@ -329,9 +363,11 @@ We use the following rocksdb column families:
 | `tx_loc_by_hash`                   | `transaction::Hash`    | `TransactionLocation`         | Create  |
 | _Transparent_                      |                        |                               |         |
 | `balance_by_transparent_addr`      | `transparent::Address` | `AddressBalanceLocation`      | Update  |
+| `balance_by_pq_key`                | `transparent::PqLock`  | `AddressBalanceLocation`      | Update  |
 | `tx_loc_by_transparent_addr_loc`   | `AddressTransaction`   | `()`                          | Create  |
-| `utxo_by_out_loc`                  | `OutputLocation`       | `transparent::Output`         | Delete  |
+| `utxo_by_out_loc`                  | `OutputLocation`       | `StoredCoin`                  | Delete  |
 | `utxo_loc_by_transparent_addr_loc` | `AddressUnspentOutput` | `()`                          | Delete  |
+| `tx_loc_by_spent_out_loc`          | `OutputLocation`       | `TransactionLocation`         | Create  |
 | _Sprout_                           |                        |                               |         |
 | `sprout_nullifiers`                | `sprout::Nullifier`    | `()`                          | Create  |
 | `sprout_anchors`                   | `sprout::tree::Root`   | `sprout::NoteCommitmentTree`  | Create  |
@@ -346,23 +382,31 @@ We use the following rocksdb column families:
 | `orchard_anchors`                  | `orchard::tree::Root`  | `()`                          | Create  |
 | `orchard_note_commitment_tree`     | `block::Height`        | `orchard::NoteCommitmentTree` | Create  |
 | `orchard_note_commitment_subtree`  | `block::Height`        | `NoteCommitmentSubtreeData`   | Create  |
+| _Ironwood_                         |                        |                               |         |
+| `ironwood_nullifiers`              | `ironwood::Nullifier`  | `()`                          | Create  |
+| `ironwood_anchors`                 | `orchard::tree::Root`  | `()`                          | Create  |
+| `ironwood_note_commitment_tree`    | `block::Height`        | `orchard::NoteCommitmentTree` | Create  |
+| `ironwood_note_commitment_subtree` | `block::Height`        | `NoteCommitmentSubtreeData`   | Create  |
 | _Chain_                            |                        |                               |         |
 | `history_tree`                     | `()`                   | `NonEmptyHistoryTree`         | Update  |
 | `tip_chain_value_pool`             | `()`                   | `ValueBalance`                | Update  |
 | `block_info`                       | `block::Height`        | `BlockInfo`                   | Create  |
 
-With the following additional modifications when compiled with the `indexer` feature:
+With the following additional modifications when compiled with the `indexer` feature
+(the column families themselves are always registered — see `STATE_COLUMN_FAMILIES_IN_CODE`
+in `zebra-state/src/service/finalized_state.rs` — but the nullifier column families store
+these richer values instead of `()`):
 
 | Column Family             | Keys                 | Values                | Changes |
 | ------------------------- | -------------------- | --------------------- | ------- |
-| _Transparent_             |                      |                       |         |
-| `tx_loc_by_spent_out_loc` | `OutputLocation`     | `TransactionLocation` | Create  |
 | _Sprout_                  |                      |                       |         |
 | `sprout_nullifiers`       | `sprout::Nullifier`  | `TransactionLocation` | Create  |
 | _Sapling_                 |                      |                       |         |
 | `sapling_nullifiers`      | `sapling::Nullifier` | `TransactionLocation` | Create  |
 | _Orchard_                 |                      |                       |         |
 | `orchard_nullifiers`      | `orchard::Nullifier` | `TransactionLocation` | Create  |
+| _Ironwood_                |                      |                       |         |
+| `ironwood_nullifiers`     | `ironwood::Nullifier` | `TransactionLocation` | Create |
 
 ### Data Formats
 
@@ -383,9 +427,15 @@ Block and Transaction Data:
 - `OutputIndex`: 24 bits, big-endian, unsigned (max ~223,000 transfers in the 2 MB block limit)
 - transparent and shielded input indexes, and shielded output indexes: 16 bits, big-endian, unsigned (max ~49,000 transfers in the 2 MB block limit)
 - `OutputLocation`: `TransactionLocation \|\| OutputIndex`
-- `AddressLocation`: the first `OutputLocation` used by a `transparent::Address`.
-  Always has the same value for each address, even if the first output is spent.
-- `Utxo`: `Output`, derives extra fields from the `OutputLocation` key
+- `AddressLocation`: the first `OutputLocation` used by a `transparent::Address`, or by a
+  post-quantum (PQ) key. Always has the same value for each address or key, even if the first
+  output is spent.
+- `transparent::PqLock`: a PQ key, stored as its 34-byte lookup key: format, scheme and
+  commitment.
+- `Utxo`: a `StoredCoin`, derives extra fields from the `OutputLocation` key
+- `StoredCoin`: a legacy coin is its `Output`. A post-quantum coin is its value with the top bit
+  set (64 bits, little-endian), then its format, scheme and commitment (34 bytes). A legacy value
+  never sets the top bit.
 - `AddressUnspentOutput`: `AddressLocation \|\| OutputLocation`,
   used instead of a `BTreeSet<OutputLocation>` value, to improve database performance
 - `AddressTransaction`: `AddressLocation \|\| TransactionLocation`
@@ -421,13 +471,14 @@ but also is used to map each `AddressLocation` to multiple `TransactionLocation`
 ```mermaid
 graph TD;
     Address -->|"balance_by_transparent_addr<br/>"| AddressBalance;
+    PqLock -->|"balance_by_pq_key<br/>"| AddressBalance;
     AddressBalance ==> Amount;
     AddressBalance ==> AddressLocation;
     AddressLocation ==> FirstOutputLocation;
     AddressLocation -.->|"tx_loc_by_transparent_addr_loc<br/>(AddressTransaction[13])"| TransactionLocation;
     TransactionLocation ==> Height;
     TransactionLocation ==> TransactionIndex;
-    OutputLocation -->|utxo_by_out_loc| Output;
+    OutputLocation -->|utxo_by_out_loc| StoredCoin;
     OutputLocation ==> TransactionLocation;
     OutputLocation ==> OutputIndex;
     AddressLocation -.->|"utxo_loc_by_transparent_addr_loc<br/>(AddressUnspentOutput[16])"| OutputLocation;
@@ -436,6 +487,7 @@ graph TD;
     Amount["Amount[8]"];
     Height["Height[3]"];
     Address["Address[21]"];
+    PqLock["PqLock[34]"];
     TransactionIndex["TransactionIndex[2]"];
     TransactionLocation["TransactionLocation[5]"];
     OutputIndex["OutputIndex[3]"];
@@ -493,7 +545,8 @@ So ReadStateService queries that only access a single key or value will always s
 a consistent view of the database.
 
 If a ReadStateService query only uses column families that have keys and values appended
-(`Never` in the Updates table above), it should ignore extra appended values.
+(`Create` in the Changes column of the tables above — entries are never updated or deleted),
+it should ignore extra appended values.
 Most queries do this by default.
 
 For more complex queries, there are several options:
@@ -581,7 +634,7 @@ So they should not be used for consensus-critical checks.
   rather than `OutPoint`. `OutPoint`s can be looked up using `tx_loc_by_hash`,
   and reconstructed using `hash_by_tx_loc`.
 
-- The `Utxo` type can be constructed from the `OutputLocation` and `Output` data,
+- The `Utxo` type can be constructed from the `OutputLocation` and `StoredCoin` data,
   `height: OutputLocation.height`, and
   `is_coinbase: OutputLocation.transaction_index == 0`
   (coinbase transactions are always the first transaction in a block).
@@ -608,6 +661,14 @@ So they should not be used for consensus-critical checks.
   so they are in chain order, and get good database performance.
   This column family also includes the `TransactionLocation`
   of the transaction for the `AddressLocation`.
+
+- `balance_by_pq_key` indexes post-quantum (PQ) coins by key, like
+  `balance_by_transparent_addr` indexes legacy coins by address. A PQ coin has no
+  script, so it has no address. A key's location is the location of its first PQ output,
+  so it never equals an address location. The key's location rows go in
+  `utxo_loc_by_transparent_addr_loc` and `tx_loc_by_transparent_addr_loc`, after that
+  location. A block write never deletes a key's balance row, because an unspent zero-value
+  coin leaves a zero balance row that still anchors the coin's location rows.
 
 - The `sprout_note_commitment_tree` stores the note commitment tree state
   at the tip of the finalized state, for the specific pool. There is always

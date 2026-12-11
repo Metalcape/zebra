@@ -7,7 +7,10 @@ use crate::{
     block,
     fmt::{HexDebug, SummaryDebug},
     history_tree::HistoryTree,
-    parameters::{NetworkUpgrade::*, GENESIS_PREVIOUS_BLOCK_HASH},
+    parameters::{
+        subsidy::scheduled_block_subsidy, NetworkUpgrade::*, GENESIS_PREVIOUS_BLOCK_HASH,
+    },
+    primitives::zcash_history::BlockCommitmentTreeRoots,
     serialization::{self, BytesInDisplayOrder},
     transaction::arbitrary::MAX_ARBITRARY_ITEMS,
     transparent::{
@@ -391,6 +394,8 @@ impl Block {
     /// Returns a strategy for creating vectors of blocks with increasing height.
     ///
     /// Each vector is `count` blocks long.
+    /// Coinbase outputs are bounded by the scheduled subsidy; fees and NSM reissuance
+    /// are left unclaimed.
     ///
     /// `check_transparent_coinbase_spend` is used to check if
     /// transparent coinbase UTXOs are valid, before using them in blocks.
@@ -429,6 +434,11 @@ impl Block {
             let mut chain_value_pools = ValueBalance::zero();
             let mut sapling_tree = sapling::tree::NoteCommitmentTree::default();
             let mut orchard_tree = orchard::tree::NoteCommitmentTree::default();
+            // Ironwood reuses the Orchard note commitment tree type. Generated v6 transactions
+            // (NU6.3+) can carry Ironwood bundles, whose note commitments are appended below and
+            // threaded through the V3 history node so commitments match validation. For pre-NU6.3
+            // chains this stays empty, and its real empty-tree root is used the same way.
+            let mut ironwood_tree = orchard::tree::NoteCommitmentTree::default();
             // The history tree usually takes care of "creating itself". But this
             // only works when blocks are pushed into it starting from genesis
             // (or at least pre-Heartwood, where the tree is not required).
@@ -445,8 +455,26 @@ impl Block {
 
                 let mut new_transactions = Vec::new();
                 for (tx_index_in_block, transaction) in block.transactions.drain(..).enumerate() {
+                    let mut transaction = (*transaction).clone();
+                    if transaction.is_coinbase() {
+                        if NetworkUpgrade::current(&current.network, *height) >= NetworkUpgrade::Nu5
+                        {
+                            transaction.set_expiry_height(*height);
+                        }
+
+                        // Arbitrary output values must not mint more than scheduled issuance.
+                        // Generated shielded bundles have zero value balance; leave fees unclaimed.
+                        let mut remaining_subsidy =
+                            scheduled_block_subsidy(*height, &current.network)
+                                .expect("generated heights have a valid scheduled subsidy");
+                        transaction.for_each_value_mut(|value| {
+                            *value = (*value).min(remaining_subsidy);
+                            remaining_subsidy = (remaining_subsidy - *value)
+                                .expect("output is bounded by the remaining subsidy");
+                        });
+                    }
                     if let Some(transaction) = fix_generated_transaction(
-                        (*transaction).clone(),
+                        transaction,
                         tx_index_in_block,
                         *height,
                         &mut chain_value_pools,
@@ -463,10 +491,22 @@ impl Block {
                         //       using `NoteCommitmentTrees::update_trees_parallel()`
                         if generate_valid_commitments && *height != Height(0) {
                             for sapling_note_commitment in transaction.sapling_note_commitments() {
-                                sapling_tree.append(*sapling_note_commitment).unwrap();
+                                sapling_tree.append(sapling_note_commitment).unwrap();
                             }
                             for orchard_note_commitment in transaction.orchard_note_commitments() {
-                                orchard_tree.append(*orchard_note_commitment).unwrap();
+                                use halo2::pasta::group::ff::PrimeField;
+                                let cm =
+                                    pallas::Base::from_repr(orchard_note_commitment.to_bytes())
+                                        .expect("valid orchard note commitment");
+                                orchard_tree.append(cm).unwrap();
+                            }
+                            for ironwood_note_commitment in transaction.ironwood_note_commitments()
+                            {
+                                use halo2::pasta::group::ff::PrimeField;
+                                let cm =
+                                    pallas::Base::from_repr(ironwood_note_commitment.to_bytes())
+                                        .expect("valid ironwood note commitment");
+                                ironwood_tree.append(cm).unwrap();
                             }
                         }
                         new_transactions.push(Arc::new(transaction));
@@ -478,6 +518,11 @@ impl Block {
 
                 // fix commitment (must be done after finishing changing the block)
                 if generate_valid_commitments {
+                    // The history tree commits to the block hash, so the merkle root must
+                    // already match the fixed transactions.
+                    Arc::make_mut(&mut block.header).merkle_root =
+                        block.transactions.iter().collect();
+
                     let current_height = block.coinbase_height().unwrap();
                     let heartwood_height = NetworkUpgrade::Heartwood
                         .activation_height(&current.network)
@@ -529,8 +574,11 @@ impl Block {
                             .push(
                                 &current.network,
                                 Arc::new(block.clone()),
-                                &sapling_tree.root(),
-                                &orchard_tree.root(),
+                                BlockCommitmentTreeRoots {
+                                    sapling: &sapling_tree.root(),
+                                    orchard: &orchard_tree.root(),
+                                    ironwood: &ironwood_tree.root(),
+                                },
                             )
                             .unwrap();
                     } else {
@@ -538,8 +586,11 @@ impl Block {
                             HistoryTree::from_block(
                                 &current.network,
                                 Arc::new(block.clone()),
-                                &sapling_tree.root(),
-                                &orchard_tree.root(),
+                                BlockCommitmentTreeRoots {
+                                    sapling: &sapling_tree.root(),
+                                    orchard: &orchard_tree.root(),
+                                    ironwood: &ironwood_tree.root(),
+                                },
                             )
                             .unwrap(),
                         );
@@ -583,29 +634,10 @@ where
         + 'static,
 {
     // Coinbase transactions must not contain Sapling spends (GHSA-rgwx-8r98-p34c).
-    // The arbitrary `Transaction` strategy generates these independently, so clear
-    // any generated Sapling shielded data on coinbase transactions before the chain
-    // builder commits them. The deserialization rejection path is still exercised
-    // by the `transaction_roundtrip` proptest and the GHSA-rgwx-8r98-p34c reproduction
-    // vector in `zebra-chain`.
-    if transaction.is_coinbase() {
-        match &mut transaction {
-            Transaction::V4 {
-                sapling_shielded_data,
-                ..
-            } => *sapling_shielded_data = None,
-            Transaction::V5 {
-                sapling_shielded_data,
-                ..
-            } => *sapling_shielded_data = None,
-            #[cfg(all(zcash_unstable = "nu7", feature = "tx_v6"))]
-            Transaction::V6 {
-                sapling_shielded_data,
-                ..
-            } => *sapling_shielded_data = None,
-            Transaction::V1 { .. } | Transaction::V2 { .. } | Transaction::V3 { .. } => {}
-        }
-    }
+    // The arbitrary `Transaction` strategies generate transparent-only transactions, so there
+    // is no generated Sapling shielded data to clear here. The deserialization rejection path
+    // is still exercised by the `transaction_roundtrip` proptest and the GHSA-rgwx-8r98-p34c
+    // reproduction vector in `zebra-chain`.
 
     let mut spend_restriction = transaction.coinbase_spend_restriction(&Network::Mainnet, height);
     let mut new_inputs = Vec::new();
@@ -638,7 +670,7 @@ where
     }
 
     // delete invalid inputs
-    *transaction.inputs_mut() = new_inputs;
+    transaction = transaction.with_transparent_inputs(new_inputs);
 
     let (_remaining_transaction_value, new_chain_value_pools) = transaction
         .fix_chain_value_pools(*chain_value_pools, &spent_outputs)
@@ -710,7 +742,7 @@ where
             )
             .is_ok()
         {
-            *transaction.outputs_mut() = Vec::new();
+            *transaction = transaction.clone().with_transparent_outputs(vec![]);
             *spend_restriction = delete_transparent_outputs;
 
             return Some(*candidate_outpoint);

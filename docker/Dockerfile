@@ -13,7 +13,7 @@
 # We first set default values for build arguments used across the stages.
 # Each stage must define the build arguments (ARGs) it uses.
 
-ARG RUST_VERSION=1.91.0
+ARG RUST_VERSION=1.100.0
 
 ARG FEATURES="default-release-binaries"
 
@@ -25,18 +25,24 @@ ARG CARGO_HOME="${HOME}/.cargo"
 ARG CARGO_TARGET_DIR="${HOME}/target"
 
 # This stage prepares Zebra's build deps and captures build args as env vars.
-FROM rust:${RUST_VERSION}-trixie AS deps
+# rust:1.100.0-trixie
+FROM rust:${RUST_VERSION}-trixie@sha256:1f65e0abcce9b449f9533df5994f2a62391059196c481a09b8e1b522dd6d75af AS deps
 SHELL ["/bin/bash", "-xo", "pipefail", "-c"]
 
 # Make the build platform available as a variable
 ARG BUILDPLATFORM
 
+# Forwarded from the caller workflow so rustc, dpkg, and other tools honour it.
+# A non-empty default is required: an empty value makes clang and usermod error.
+ARG SOURCE_DATE_EPOCH=0
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
+
 # Install zebra build deps
 RUN apt-get -qq update && \
     apt-get -qq install -y --no-install-recommends \
-    libclang-dev \
-    protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/* /tmp/*
+    libclang-dev=1:19.0-* \
+    protobuf-compiler=3.21.12-* \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/log/* /var/cache/ldconfig/aux-cache
 
 # Build arguments and variables
 ARG CARGO_INCREMENTAL
@@ -53,8 +59,15 @@ ENV CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
 # We also download needed dependencies for tests to work, from other images.
 # An entrypoint.sh is only available in this step for easier test handling with variables.
 FROM deps AS tests
+SHELL ["/bin/bash", "-xo", "pipefail", "-c"]
 
+# The tests run `cargo` again when the container starts, and zebrad reads SHORT_SHA at
+# compile time, so cargo rebuilds zebrad if the value differs from the image build. Keeping
+# it in the environment avoids that rebuild, which would drop the commit from zebrad's
+# version and its Sentry release name. Cargo treats an empty value as changed on every
+# build, so the build here and entrypoint.sh unset it when it's empty.
 ARG SHORT_SHA
+ENV SHORT_SHA=${SHORT_SHA}
 ARG FEATURES
 ENV FEATURES=${FEATURES}
 
@@ -85,7 +98,7 @@ ARG CARGO_TARGET_DIR
 
 # Download and install cargo-nextest, curl and librocksdb-dev.
 RUN apt-get -qq update && \
-    apt-get -qq install -y --no-install-recommends librocksdb-dev curl && \
+    apt-get -qq install -y --no-install-recommends librocksdb-dev=9.10.0-* curl=8.14.1-* && \
     mkdir -p "${CARGO_HOME}/bin" && \
     case ${BUILDPLATFORM:-linux/$(uname -m)} in \
         "linux/amd64"|"linux/x86_64") ARCH="linux" ;; \
@@ -95,7 +108,7 @@ RUN apt-get -qq update && \
     curl -LsSf "https://get.nexte.st/latest/${ARCH}" | tar zxf - -C "${CARGO_HOME}/bin" && \
     apt-get -qq remove --purge -y curl && \
     apt-get -qq autoremove -y && \
-    rm -rf /var/lib/apt/lists/* /tmp/*
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/log/* /var/cache/ldconfig/aux-cache
 
 # Link RocksDB dynamically for faster test builds.
 ENV ROCKSDB_LIB_DIR="/usr/lib/"
@@ -105,7 +118,7 @@ COPY --link --chown=${UID}:${GID} ./ ${HOME}
 
 # Build Zebra test binaries using nextest, but don't run them.
 # This also copies the necessary binaries to /usr/local/bin.
-RUN [ -n "${SHORT_SHA}" ] && export SHORT_SHA="${SHORT_SHA}" || true; \
+RUN [ -n "${SHORT_SHA}" ] || unset SHORT_SHA; \
     cargo nextest run --locked --release --no-run --features "${FEATURES}" && \
     # Copy binaries to standard location
     cp ${CARGO_TARGET_DIR}/release/zebrad /usr/local/bin && \
@@ -117,8 +130,13 @@ RUN [ -n "${SHORT_SHA}" ] && export SHORT_SHA="${SHORT_SHA}" || true; \
     chown -R ${UID}:${GID} ${CARGO_HOME} && \
     chown -R ${UID}:${GID} ${CARGO_TARGET_DIR}
 
-# Copy the lightwalletd binary and source files to be able to run tests
-COPY --link --from=electriccoinco/lightwalletd:v0.4.17 /usr/local/bin/lightwalletd /usr/local/bin/
+# Copy the lightwalletd binary and source files to be able to run tests.
+#
+# This must be a lightwalletd release that can parse the transaction versions in
+# the blocks the tests sync: v6 transactions (version group ID 0xD884B698) were
+# introduced by NU6.3, so anything older than v0.5.0 stalls at the NU6.3
+# activation height and the lightwalletd tests time out.
+COPY --link --from=electriccoinco/lightwalletd:v0.5.3 /usr/local/bin/lightwalletd /usr/local/bin/
 
 COPY --link --chown=${UID}:${GID} ./docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
@@ -142,10 +160,24 @@ WORKDIR ${HOME}
 ARG CARGO_HOME
 ARG CARGO_TARGET_DIR
 
+# Strip absolute build paths from the binary so it doesn't depend on the build layout.
+ENV RUSTFLAGS="--remap-path-prefix=${HOME}=/zebra --remap-path-prefix=${CARGO_HOME}=/cargo"
+
+# The target cache mount is shared by every build on the builder, from any
+# branch. Cargo treats a workspace crate as fresh when its sources are older than
+# its cached artifacts, and a checkout is often older than a build that another
+# branch ran in the meantime, so this build could link, or entirely reuse, crates
+# compiled from someone else's sources. So the workspace crates are always
+# rebuilt here and only third-party dependencies, which cargo keys by version,
+# come from the cache. `sharing=locked` keeps another build from writing to the
+# target directory between the clean, the build and the copy. That only holds
+# against builds that also lock it, so the cache has its own `id` instead of
+# sharing one with builds that still use the shared mount of older Dockerfiles.
 RUN --mount=type=bind,source=tower-batch-control,target=tower-batch-control \
     --mount=type=bind,source=tower-fallback,target=tower-fallback \
     --mount=type=bind,source=zebra-chain,target=zebra-chain \
     --mount=type=bind,source=zebra-consensus,target=zebra-consensus \
+    --mount=type=bind,source=zebra-fuzz/fuzz,target=zebra-fuzz/fuzz \
     --mount=type=bind,source=zebra-network,target=zebra-network \
     --mount=type=bind,source=zebra-node-services,target=zebra-node-services \
     --mount=type=bind,source=zebra-rpc,target=zebra-rpc \
@@ -156,18 +188,29 @@ RUN --mount=type=bind,source=tower-batch-control,target=tower-batch-control \
     --mount=type=bind,source=zebrad,target=zebrad \
     --mount=type=bind,source=Cargo.toml,target=Cargo.toml \
     --mount=type=bind,source=Cargo.lock,target=Cargo.lock \
-    --mount=type=cache,target=${CARGO_TARGET_DIR} \
+    --mount=type=cache,id=zebra-release-target,target=${CARGO_TARGET_DIR},sharing=locked \
     --mount=type=cache,target=${CARGO_HOME} \
     [ -n "${SHORT_SHA}" ] && export SHORT_SHA="${SHORT_SHA}" || true; \
+    # Clean the production crates mounted above; zebra-fuzz/fuzz is mounted
+    # for workspace discovery but is not built by --package zebrad.
+    cargo clean --release \
+        --package tower-batch-control --package tower-fallback --package zebra-chain \
+        --package zebra-consensus --package zebra-network --package zebra-node-services \
+        --package zebra-rpc --package zebra-script --package zebra-state \
+        --package zebra-test --package zebra-utils --package zebrad && \
     cargo build --locked --release --features "${FEATURES}" --package zebrad --bin zebrad && \
     cp ${CARGO_TARGET_DIR}/release/zebrad /usr/local/bin
 
 # This stage starts from scratch using Debian and copies the built zebrad binary
 # from the `release` stage along with other binaries and files.
-FROM debian:trixie-slim AS runtime
+# debian:trixie-slim
+FROM debian:trixie-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2 AS runtime
 
 ARG FEATURES
 ENV FEATURES=${FEATURES}
+
+ARG SOURCE_DATE_EPOCH=0
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}
 
 # Create a non-privileged user for running `zebrad`.
 #
@@ -195,9 +238,9 @@ ENV HOME=${HOME}
 # Install curl for healtchecks and adduser for user/group creation
 RUN apt-get -q update && \
     apt-get -q install -y --no-install-recommends \
-    adduser \
-    curl \
-    && rm -rf /var/lib/apt/lists/* /tmp/*
+    adduser=3.152* \
+    curl=8.14.1-* \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/log/* /var/cache/ldconfig/aux-cache
 
 RUN addgroup --quiet --gid ${GID} ${USER} && \
     adduser --quiet --gid ${GID} --uid ${UID} --home ${HOME} ${USER} --disabled-password --gecos ""

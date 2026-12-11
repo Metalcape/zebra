@@ -14,7 +14,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use zebra_chain::{
-    block::Height,
+    block::{self, Height},
     orchard,
     parameters::NetworkUpgrade,
     primitives::zcash_history::HistoryNodeIndex,
@@ -51,6 +51,30 @@ where
     chain
         .and_then(|chain| chain.as_ref().sapling_tree(hash_or_height))
         .or_else(|| db.sapling_tree_by_hash_or_height(hash_or_height))
+}
+
+/// Returns the Sapling
+/// [`NoteCommitmentTree`](sapling::tree::NoteCommitmentTree) for the block with `hash`,
+/// if it exists in any of the non-finalized `chains` or finalized `db`.
+///
+/// Unlike [`sapling_tree`], this checks every non-finalized chain (best chain first,
+/// then side chains), so it is immune to reorgs that move a block from the best chain
+/// onto a still-retained side chain.
+pub fn any_sapling_tree<'a, C: AsRef<Chain> + 'a>(
+    mut chains: impl Iterator<Item = &'a C>,
+    db: &ZebraDb,
+    hash: block::Hash,
+) -> Option<Arc<sapling::tree::NoteCommitmentTree>> {
+    // # Correctness
+    //
+    // Lookups are by hash, not height, because the same height can have different
+    // treestates in different chain forks. A block hash identifies a single treestate,
+    // which is the same in whichever chain or the finalized state contains the block,
+    // so we check the most efficient alternative first. (`chains` are always in memory,
+    // but `db` stores blocks on disk, with a memory cache.)
+    chains
+        .find_map(|chain| chain.as_ref().sapling_tree(hash.into()))
+        .or_else(|| db.sapling_tree_by_hash_or_height(hash.into()))
 }
 
 /// Returns a list of Sapling [`NoteCommitmentSubtree`]s with indexes in the provided range.
@@ -96,6 +120,30 @@ where
         .or_else(|| db.orchard_tree_by_hash_or_height(hash_or_height))
 }
 
+/// Returns the Orchard
+/// [`NoteCommitmentTree`](orchard::tree::NoteCommitmentTree) for the block with `hash`,
+/// if it exists in any of the non-finalized `chains` or finalized `db`.
+///
+/// Unlike [`orchard_tree`], this checks every non-finalized chain (best chain first,
+/// then side chains), so it is immune to reorgs that move a block from the best chain
+/// onto a still-retained side chain.
+pub fn any_orchard_tree<'a, C: AsRef<Chain> + 'a>(
+    mut chains: impl Iterator<Item = &'a C>,
+    db: &ZebraDb,
+    hash: block::Hash,
+) -> Option<Arc<orchard::tree::NoteCommitmentTree>> {
+    // # Correctness
+    //
+    // Lookups are by hash, not height, because the same height can have different
+    // treestates in different chain forks. A block hash identifies a single treestate,
+    // which is the same in whichever chain or the finalized state contains the block,
+    // so we check the most efficient alternative first. (`chains` are always in memory,
+    // but `db` stores blocks on disk, with a memory cache.)
+    chains
+        .find_map(|chain| chain.as_ref().orchard_tree(hash.into()))
+        .or_else(|| db.orchard_tree_by_hash_or_height(hash.into()))
+}
+
 /// Returns a list of Orchard [`NoteCommitmentSubtree`]s with indexes in the provided range.
 ///
 /// If there is no subtree at the first index in the range, the returned list is empty.
@@ -115,6 +163,77 @@ where
         range,
         |chain, range| chain.orchard_subtrees_in_range(range),
         |range| db.orchard_subtree_list_by_index_range(range),
+    )
+}
+
+/// Returns the Ironwood
+/// [`NoteCommitmentTree`](orchard::tree::NoteCommitmentTree) specified by a
+/// hash or height, if it exists in the non-finalized `chain` or finalized `db`.
+///
+/// Ironwood reuses the Orchard note commitment tree type, in a separate tree.
+pub fn ironwood_tree<C>(
+    chain: Option<C>,
+    db: &ZebraDb,
+    hash_or_height: HashOrHeight,
+) -> Option<Arc<orchard::tree::NoteCommitmentTree>>
+where
+    C: AsRef<Chain>,
+{
+    // # Correctness
+    //
+    // Since Ironwood treestates are the same in the finalized and non-finalized
+    // state, we check the most efficient alternative first. (`chain` is always
+    // in memory, but `db` stores blocks on disk, with a memory cache.)
+    chain
+        .and_then(|chain| chain.as_ref().ironwood_tree(hash_or_height))
+        .or_else(|| db.ironwood_tree_by_hash_or_height(hash_or_height))
+}
+
+/// Returns the Ironwood
+/// [`NoteCommitmentTree`](orchard::tree::NoteCommitmentTree) for the block with `hash`,
+/// if it exists in any of the non-finalized `chains` or finalized `db`.
+///
+/// Unlike [`ironwood_tree`], this checks every non-finalized chain (best chain first,
+/// then side chains), so it is immune to reorgs that move a block from the best chain
+/// onto a still-retained side chain.
+///
+/// Ironwood reuses the Orchard note commitment tree type, in a separate tree.
+pub fn any_ironwood_tree<'a, C: AsRef<Chain> + 'a>(
+    mut chains: impl Iterator<Item = &'a C>,
+    db: &ZebraDb,
+    hash: block::Hash,
+) -> Option<Arc<orchard::tree::NoteCommitmentTree>> {
+    // # Correctness
+    //
+    // Lookups are by hash, not height, because the same height can have different
+    // treestates in different chain forks. A block hash identifies a single treestate,
+    // which is the same in whichever chain or the finalized state contains the block,
+    // so we check the most efficient alternative first. (`chains` are always in memory,
+    // but `db` stores blocks on disk, with a memory cache.)
+    chains
+        .find_map(|chain| chain.as_ref().ironwood_tree(hash.into()))
+        .or_else(|| db.ironwood_tree_by_hash_or_height(hash.into()))
+}
+
+/// Returns a list of Ironwood [`NoteCommitmentSubtree`]s with indexes in the provided range.
+///
+/// If there is no subtree at the first index in the range, the returned list is empty.
+/// Otherwise, subtrees are continuous up to the finalized tip.
+///
+/// See [`subtrees`] for more details.
+pub fn ironwood_subtrees<C>(
+    chain: Option<C>,
+    db: &ZebraDb,
+    range: impl std::ops::RangeBounds<NoteCommitmentSubtreeIndex> + Clone,
+) -> BTreeMap<NoteCommitmentSubtreeIndex, NoteCommitmentSubtreeData<orchard::tree::Node>>
+where
+    C: AsRef<Chain>,
+{
+    subtrees(
+        chain,
+        range,
+        |chain, range| chain.ironwood_subtrees_in_range(range),
+        |range| db.ironwood_subtree_list_by_index_range(range),
     )
 }
 

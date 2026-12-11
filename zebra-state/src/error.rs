@@ -1,16 +1,17 @@
 //! Error types for Zebra's state.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use derive_new::new;
 use thiserror::Error;
 
+use tokio::sync::broadcast::error::RecvError;
 use zebra_chain::{
     amount::{self, NegativeAllowed, NonNegative},
     block,
     history_tree::HistoryTreeError,
-    orchard, sapling, sprout, transaction, transparent,
+    ironwood, orchard, sapling, sprout, transaction, transparent,
     value_balance::{ValueBalance, ValueBalanceError},
     work::difficulty::CompactDifficulty,
 };
@@ -42,6 +43,81 @@ impl From<BoxError> for CloneError {
 /// A boxed [`std::error::Error`].
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+/// A known finalized block cannot be read as a complete block.
+///
+/// Unknown blocks and incomplete secondary views return `Ok(None)` instead. Missing primary bodies
+/// indicate corruption until historical body pruning is supported.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum BlockReadError {
+    /// Some or all transaction rows are missing from a known block.
+    #[error("block body unavailable at height {height:?}: stored transactions are incomplete")]
+    BlockBodyUnavailable {
+        /// The height of the known block.
+        height: block::Height,
+    },
+
+    /// The retained header or transaction-location index is inconsistent.
+    #[error("corrupt block metadata at height {height:?}")]
+    CorruptBlock {
+        /// The height of the known block.
+        height: block::Height,
+    },
+}
+
+/// An error describing why opening the finalized state database failed.
+///
+/// These errors are recoverable open-time failures that the caller can report,
+/// as opposed to invariant violations that indicate a bug.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum StateInitError {
+    /// A read-only state was requested, but the configured cache directory is
+    /// missing or unreadable.
+    ///
+    /// A read-only secondary instance must never create the primary's cache
+    /// directory, so a missing or unreadable directory is a fatal configuration
+    /// error rather than something to be created.
+    #[error(
+        "cannot open read-only state: cache directory {path:?} is missing or unreadable. \
+         Hint: a read-only state requires an existing Zebra cache directory; check that the \
+         state cache_dir in the Zebra config points at a running Zebra node's cache directory"
+    )]
+    ReadOnlyCacheDirUnreadable {
+        /// The configured cache directory that could not be read.
+        path: PathBuf,
+        /// The underlying I/O error returned while reading the directory.
+        source: std::io::Error,
+    },
+
+    /// A read-only state was requested, but no database exists at the expected
+    /// path.
+    ///
+    /// A read-only secondary instance cannot create a database, so the absence
+    /// of an existing database is a fatal configuration error.
+    #[error(
+        "cannot open read-only state: no database found at {path:?}. \
+         Hint: a read-only state requires an existing finalized database created by a running \
+         Zebra node; check that the state cache_dir in the Zebra config points at that node's \
+         cache directory"
+    )]
+    ReadOnlyDatabaseNotFound {
+        /// The database path at which no database was found.
+        path: PathBuf,
+    },
+
+    /// A read-only state was requested together with an ephemeral database.
+    ///
+    /// A read-only secondary follows another process's primary database and must
+    /// never delete it, whereas an ephemeral database deletes its files on drop. The
+    /// two are mutually exclusive, so requesting both is a fatal configuration error.
+    #[error(
+        "cannot open read-only state: an ephemeral database was also requested. \
+         Hint: a read-only state follows an existing Zebra node's database and must not \
+         delete it; set `ephemeral = false`, or do not request a read-only state"
+    )]
+    ReadOnlyEphemeralConflict,
+}
+
 /// An error describing why a block could not be queued to be committed to the state.
 #[derive(Debug, Error, Clone, PartialEq, Eq, new)]
 pub enum CommitBlockError {
@@ -62,6 +138,11 @@ pub enum CommitBlockError {
     #[error("block commit task exited. Is Zebra shutting down?")]
     #[non_exhaustive]
     WriteTaskExited,
+
+    /// The queue of blocks waiting for their parent blocks was full, so the state dropped this
+    /// block. It might be valid.
+    #[error("block was dropped from the full queue of blocks waiting for their parent blocks")]
+    OrphanQueueFull,
 }
 
 impl CommitBlockError {
@@ -70,12 +151,63 @@ impl CommitBlockError {
     pub fn is_duplicate_request(&self) -> bool {
         matches!(self, CommitBlockError::Duplicate { .. })
     }
+
+    /// Returns `true` if the block's authorizing data doesn't match the commitment in
+    /// its header.
+    ///
+    /// See [`ValidateContextError::is_auth_commitment_mismatch()`] for why this is
+    /// tracked separately from the misbehaviour score: the served body is invalid, but
+    /// the block hash is still valid and still wanted, so the syncer re-requests it
+    /// instead of restarting the sync round.
+    pub fn is_auth_commitment_mismatch(&self) -> bool {
+        match self {
+            CommitBlockError::ValidateContextError(err) => err.is_auth_commitment_mismatch(),
+            CommitBlockError::Duplicate { .. }
+            | CommitBlockError::WriteTaskExited
+            | CommitBlockError::OrphanQueueFull => false,
+        }
+    }
+
+    /// Returns `true` if the block was rejected only because an ancestor's authorizing
+    /// data didn't match the commitment in its header.
+    ///
+    /// See [`ValidateContextError::is_descendant_of_auth_commitment_mismatch()`].
+    pub fn is_descendant_of_auth_commitment_mismatch(&self) -> bool {
+        match self {
+            CommitBlockError::ValidateContextError(err) => {
+                err.is_descendant_of_auth_commitment_mismatch()
+            }
+            CommitBlockError::Duplicate { .. }
+            | CommitBlockError::WriteTaskExited
+            | CommitBlockError::OrphanQueueFull => false,
+        }
+    }
+
+    /// Returns a suggested misbehaviour score increment for a certain error.
+    ///
+    /// Consensus-invalid subsidies and authorizing-data commitments score 100.
+    /// Duplicate requests, shutdowns, full queues, and rejected-ancestor descendants score 0.
+    pub fn misbehavior_score(&self) -> u32 {
+        match self {
+            CommitBlockError::ValidateContextError(err) => err.misbehavior_score(),
+            CommitBlockError::Duplicate { .. }
+            | CommitBlockError::WriteTaskExited
+            | CommitBlockError::OrphanQueueFull => 0,
+        }
+    }
 }
 
 /// An error describing why a `CommitSemanticallyVerified` request failed.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("could not commit semantically-verified block")]
 pub struct CommitSemanticallyVerifiedError(#[from] CommitBlockError);
+
+impl CommitSemanticallyVerifiedError {
+    /// Returns the [`CommitBlockError`] describing why the commit failed.
+    pub fn inner(&self) -> &CommitBlockError {
+        &self.0
+    }
+}
 
 impl From<ValidateContextError> for CommitSemanticallyVerifiedError {
     fn from(value: ValidateContextError) -> Self {
@@ -105,6 +237,13 @@ impl<E: std::error::Error + 'static> From<BoxError> for LayeredStateError<E> {
 #[error("could not commit checkpoint-verified block")]
 pub struct CommitCheckpointVerifiedError(#[from] CommitBlockError);
 
+impl CommitCheckpointVerifiedError {
+    /// Returns the [`CommitBlockError`] describing why the commit failed.
+    pub fn inner(&self) -> &CommitBlockError {
+        &self.0
+    }
+}
+
 impl From<ValidateContextError> for CommitCheckpointVerifiedError {
     fn from(value: ValidateContextError) -> Self {
         Self(CommitBlockError::ValidateContextError(Box::new(value)))
@@ -130,6 +269,10 @@ pub enum InvalidateError {
     /// The block hash was not found in any non-finalized chain.
     #[error("block hash {0} not found in any non-finalized chain")]
     BlockNotFound(block::Hash),
+
+    /// Invalidating this root would remove the only non-finalized chain.
+    #[error("cannot invalidate block {0}: it is the root of the only non-finalized chain")]
+    OnlyChainRoot(block::Hash),
 }
 
 /// An error describing why a `ReconsiderBlock` request failed.
@@ -159,6 +302,38 @@ pub enum ReconsiderError {
     /// The reconsider request was dropped before processing.
     #[error("reconsider block request was unexpectedly dropped")]
     ReconsiderResponseDropped,
+
+    /// Replaying an invalidated block into the restored chain failed contextual
+    /// validation.
+    #[error("replaying a previously invalidated block failed contextual validation: {0}")]
+    ReplayFailed(#[source] ValidateContextError),
+}
+
+/// An error describing why an `AwaitUtxo` request failed.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum AwaitUtxoError {
+    /// The state stopped responding, for example because it was dropped
+    /// during shutdown, before the UTXO could be found.
+    #[error("the state stopped responding before the UTXO arrived")]
+    Cancelled,
+
+    /// An internal channel error occurred while waiting for the UTXO.
+    #[error("internal channel error while waiting for the UTXO: receiver lagged by {0}")]
+    Lagged(u64),
+
+    /// The `ReadStateService` returned an error while looking up the UTXO.
+    #[error("the read state service returned an error: {0}")]
+    ReadStateFailed(#[source] BoxError),
+}
+
+impl From<RecvError> for AwaitUtxoError {
+    fn from(err: RecvError) -> Self {
+        match err {
+            RecvError::Closed => AwaitUtxoError::Cancelled,
+            RecvError::Lagged(skipped) => AwaitUtxoError::Lagged(skipped),
+        }
+    }
 }
 
 /// An error describing why a block failed contextual validation.
@@ -184,6 +359,13 @@ pub enum ValidateContextError {
     #[error("block height {candidate_height:?} is not one greater than its parent block's height {parent_height:?}")]
     #[non_exhaustive]
     NonSequentialBlock {
+        candidate_height: block::Height,
+        parent_height: block::Height,
+    },
+
+    #[error("block height {candidate_height:?} is not one greater than its finalized parent block's height {parent_height:?}")]
+    #[non_exhaustive]
+    NonSequentialFinalizedChild {
         candidate_height: block::Height,
         parent_height: block::Height,
     },
@@ -227,6 +409,22 @@ pub enum ValidateContextError {
     #[non_exhaustive]
     EarlyTransparentSpend { outpoint: transparent::OutPoint },
 
+    /// A legacy transparent input spends a post-quantum coin, or a post-quantum input spends a
+    /// legacy coin.
+    #[error(
+        "transparent spend of the wrong coin kind: a {} input spends {outpoint:?}, \
+         which is not a {} coin",
+        if *pq_input { "post-quantum" } else { "legacy" },
+        if *pq_input { "post-quantum" } else { "legacy" },
+    )]
+    #[non_exhaustive]
+    TransparentSpendKindMismatch {
+        /// The spent outpoint.
+        outpoint: transparent::OutPoint,
+        /// `true` if a post-quantum input spends the coin, and `false` if a legacy input does.
+        pq_input: bool,
+    },
+
     #[error(
         "unshielded transparent coinbase spend: {outpoint:?} \
          must be spent in a transaction which only has shielded outputs"
@@ -267,6 +465,13 @@ pub enum ValidateContextError {
     #[non_exhaustive]
     DuplicateOrchardNullifier {
         nullifier: orchard::Nullifier,
+        in_finalized_state: bool,
+    },
+
+    #[error("ironwood double-spend: duplicate nullifier: {nullifier:?}, in finalized state: {in_finalized_state:?}")]
+    #[non_exhaustive]
+    DuplicateIronwoodNullifier {
+        nullifier: ironwood::Nullifier,
         in_finalized_state: bool,
     },
 
@@ -339,6 +544,17 @@ pub enum ValidateContextError {
         height: Option<block::Height>,
     },
 
+    #[error(
+        "invalid block subsidy, funding stream, or miner fee payment in block {block_hash:?} at \
+         {height:?}: {subsidy_error}"
+    )]
+    #[non_exhaustive]
+    InvalidSubsidy {
+        subsidy_error: zebra_chain::parameters::subsidy::CoinbaseTransactionError,
+        height: block::Height,
+        block_hash: block::Hash,
+    },
+
     #[error("error updating a note commitment tree: {0}")]
     NoteCommitmentTreeError(#[from] zebra_chain::parallel::tree::NoteCommitmentTreeError),
 
@@ -383,6 +599,100 @@ pub enum ValidateContextError {
         tx_index_in_block: Option<usize>,
         transaction_hash: transaction::Hash,
     },
+
+    #[error(
+        "unknown Ironwood anchor: {anchor:?},\n\
+         {height:?}, index in block: {tx_index_in_block:?}, {transaction_hash:?}"
+    )]
+    #[non_exhaustive]
+    UnknownIronwoodAnchor {
+        // Ironwood reuses the Orchard tree root type.
+        anchor: orchard::tree::Root,
+        height: Option<block::Height>,
+        tx_index_in_block: Option<usize>,
+        transaction_hash: transaction::Hash,
+    },
+
+    /// The block was not validated because an ancestor in the same queued chain
+    /// failed contextual validation.
+    ///
+    /// This is a distinct variant, rather than a copy of the ancestor's error, so the
+    /// peer that served this block isn't scored or classified for the ancestor's
+    /// failure.
+    #[error("ancestor block {ancestor_hash} failed contextual validation")]
+    #[non_exhaustive]
+    AncestorRejected {
+        ancestor_hash: block::Hash,
+        source: Box<ValidateContextError>,
+    },
+}
+
+impl ValidateContextError {
+    /// Returns `true` if the block's authorizing data doesn't match the commitment in
+    /// its header.
+    ///
+    /// From NU5 onward, the block header hash and merkle root don't commit to the
+    /// authorizing data, so a peer can serve a forged body for a canonical header
+    /// without changing the block hash. A mismatched authorizing data commitment proves
+    /// the served body doesn't belong to its header, and an honest peer never serves
+    /// such a body, so the serving peer is misbehaving and the hash is still wanted.
+    pub fn is_auth_commitment_mismatch(&self) -> bool {
+        matches!(
+            self,
+            ValidateContextError::InvalidBlockCommitment(
+                block::CommitmentError::InvalidChainHistoryBlockTxAuthCommitment { .. },
+            )
+        )
+    }
+
+    /// Returns `true` if the block was rejected only because an ancestor's authorizing
+    /// data didn't match the commitment in its header.
+    ///
+    /// The ancestor's served body was forged, but its hash is still wanted, so this
+    /// block's hash is still wanted too. The peer that served this block isn't the one
+    /// that forged the ancestor, so it must not be scored.
+    pub fn is_descendant_of_auth_commitment_mismatch(&self) -> bool {
+        matches!(
+            self,
+            ValidateContextError::AncestorRejected { source, .. }
+                if source.is_auth_commitment_mismatch()
+        )
+    }
+
+    /// Wraps `self`, the error of a rejected ancestor block, into the error for one of
+    /// its descendants, so the descendant carries neither the ancestor's misbehaviour
+    /// score nor its classification.
+    pub fn for_descendant(&self, ancestor_hash: block::Hash) -> Self {
+        match self {
+            // Keep the original failing ancestor, so deep descendants don't nest errors.
+            ValidateContextError::AncestorRejected { .. } => self.clone(),
+            _ => ValidateContextError::AncestorRejected {
+                ancestor_hash,
+                source: Box::new(self.clone()),
+            },
+        }
+    }
+
+    /// Returns a suggested misbehaviour score increment for a certain error.
+    pub fn misbehavior_score(&self) -> u32 {
+        match self {
+            // A forged body proves the serving peer misbehaved, see
+            // `is_auth_commitment_mismatch()`.
+            ValidateContextError::InvalidBlockCommitment(
+                block::CommitmentError::InvalidChainHistoryBlockTxAuthCommitment { .. },
+            ) => 100,
+            // A wrong block subsidy, funding stream, or miner fee payment is invalid given only
+            // the block and its parent, so the peer that sent it is misbehaving.
+            ValidateContextError::InvalidSubsidy { .. } => 100,
+            // The parent's height is known, so the block is invalid on its own.
+            ValidateContextError::NonSequentialFinalizedChild { .. } => 100,
+            // The txid of the transaction that created a coin commits to its legacy output count
+            // and its post-quantum outputs, so no chain can change the kind of the coin at an
+            // outpoint. A spend of the wrong kind is invalid on every chain.
+            ValidateContextError::TransparentSpendKindMismatch { .. } => 100,
+            _other => 0,
+        }
+    }
 }
 
 impl From<sprout::tree::NoteCommitmentTreeError> for ValidateContextError {
@@ -421,5 +731,102 @@ impl DuplicateNullifierError for orchard::Nullifier {
             nullifier: *self,
             in_finalized_state,
         }
+    }
+}
+
+impl DuplicateNullifierError for ironwood::Nullifier {
+    fn duplicate_nullifier_error(&self, in_finalized_state: bool) -> ValidateContextError {
+        ValidateContextError::DuplicateIronwoodNullifier {
+            nullifier: *self,
+            in_finalized_state,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zebra_chain::block::Height;
+
+    #[test]
+    fn commit_block_error_misbehavior_scores() {
+        let context_err = CommitBlockError::ValidateContextError(Box::new(
+            ValidateContextError::NonSequentialBlock {
+                candidate_height: Height(5),
+                parent_height: Height(3),
+            },
+        ));
+        assert_eq!(context_err.misbehavior_score(), 0);
+
+        let dup_err = CommitBlockError::Duplicate {
+            hash_or_height: None,
+            location: KnownBlock::BestChain,
+        };
+        assert_eq!(dup_err.misbehavior_score(), 0);
+
+        // A mismatched authorizing data commitment means the served body doesn't
+        // belong to its header, so the serving peer must be scored.
+        let auth_commitment_err = CommitBlockError::ValidateContextError(Box::new(
+            ValidateContextError::InvalidBlockCommitment(
+                block::CommitmentError::InvalidChainHistoryBlockTxAuthCommitment {
+                    expected: [1; 32],
+                    actual: [2; 32],
+                },
+            ),
+        ));
+        assert_eq!(auth_commitment_err.misbehavior_score(), 100);
+    }
+
+    /// The state rejects queued descendants along with a failed block, but the peers that
+    /// served them didn't serve the failed block, so they must not inherit its score or
+    /// classification.
+    #[test]
+    fn descendant_errors_are_not_scored() {
+        let auth_commitment_err = ValidateContextError::InvalidBlockCommitment(
+            block::CommitmentError::InvalidChainHistoryBlockTxAuthCommitment {
+                expected: [1; 32],
+                actual: [2; 32],
+            },
+        );
+        let forged_hash = block::Hash([1; 32]);
+
+        let child_err = auth_commitment_err.for_descendant(forged_hash);
+        assert_eq!(child_err.misbehavior_score(), 0);
+        assert!(!child_err.is_auth_commitment_mismatch());
+        assert!(child_err.is_descendant_of_auth_commitment_mismatch());
+
+        // Deeper descendants keep pointing at the block that actually failed.
+        let grandchild_err = child_err.for_descendant(block::Hash([2; 32]));
+        assert_eq!(grandchild_err, child_err);
+
+        let commit_err = CommitBlockError::ValidateContextError(Box::new(child_err));
+        assert_eq!(commit_err.misbehavior_score(), 0);
+        assert!(!commit_err.is_auth_commitment_mismatch());
+        assert!(commit_err.is_descendant_of_auth_commitment_mismatch());
+
+        // Descendants of other contextual failures aren't re-requested.
+        let other_child_err = ValidateContextError::NonSequentialBlock {
+            candidate_height: Height(5),
+            parent_height: Height(3),
+        }
+        .for_descendant(forged_hash);
+        assert_eq!(other_child_err.misbehavior_score(), 0);
+        assert!(!other_child_err.is_descendant_of_auth_commitment_mismatch());
+    }
+
+    #[test]
+    fn invalid_subsidy_commit_error_misbehavior_score() {
+        use zebra_chain::parameters::subsidy::{CoinbaseTransactionError, SubsidyError};
+
+        let invalid_subsidy = ValidateContextError::InvalidSubsidy {
+            subsidy_error: CoinbaseTransactionError::Subsidy(SubsidyError::InvalidMinerFees),
+            height: Height(5),
+            block_hash: zebra_chain::block::Hash([0; 32]),
+        };
+        let descendant = invalid_subsidy.for_descendant(block::Hash([1; 32]));
+        assert_eq!(descendant.misbehavior_score(), 0);
+        assert!(!descendant.is_descendant_of_auth_commitment_mismatch());
+        let subsidy_err = CommitBlockError::ValidateContextError(Box::new(invalid_subsidy));
+        assert_eq!(subsidy_err.misbehavior_score(), 100);
     }
 }

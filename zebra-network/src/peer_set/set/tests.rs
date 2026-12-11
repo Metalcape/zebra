@@ -2,35 +2,44 @@
 
 #![allow(clippy::unwrap_in_result)]
 
-use std::{net::SocketAddr, sync::Arc};
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::{net::IpAddr, sync::Arc};
 
-use futures::{channel::mpsc, stream, Stream, StreamExt};
+use futures::channel::mpsc;
+#[cfg(test)]
+use futures::{stream, Stream, StreamExt};
+#[cfg(test)]
 use proptest::{collection::vec, prelude::*};
+#[cfg(test)]
 use proptest_derive::Arbitrary;
 use tokio::{
     sync::{broadcast, watch},
     task::JoinHandle,
 };
-use tower::{
-    discover::{Change, Discover},
-    BoxError,
-};
+#[cfg(test)]
+use tower::discover::Change;
+use tower::{discover::Discover, BoxError};
 use tracing::Span;
 
-use zebra_chain::{
-    block,
-    chain_tip::ChainTip,
-    parameters::{Network, NetworkUpgrade},
-};
+#[cfg(test)]
+use zebra_chain::{block, parameters::NetworkUpgrade};
+use zebra_chain::{chain_tip::ChainTip, parameters::Network};
 
 use crate::{
     address_book::AddressMetrics,
     constants::DEFAULT_MAX_CONNS_PER_IP,
-    peer::{ClientTestHarness, LoadTrackedClient, MinimumPeerVersion},
+    peer::{LoadTrackedClient, MinimumPeerVersion},
     peer_set::{set::MorePeers, InventoryChange, PeerSet},
-    protocol::external::types::Version,
     AddressBook, Config, PeerSocketAddr,
 };
+#[cfg(test)]
+use crate::{peer::ClientTestHarness, protocol::external::types::Version};
+
+pub mod consumer;
+
+#[cfg(test)]
+mod bans;
 
 #[cfg(test)]
 mod prop;
@@ -41,15 +50,18 @@ mod vectors;
 /// The maximum number of arbitrary peers to generate in [`PeerVersions`].
 ///
 /// This affects the maximum number of peer connections added to the [`PeerSet`] during the tests.
+#[cfg(test)]
 const MAX_PEERS: usize = 20;
 
 /// A helper type to generate arbitrary peer versions which can then become mock peer services.
+#[cfg(test)]
 #[derive(Arbitrary, Debug)]
 struct PeerVersions {
     #[proptest(strategy = "vec(any::<Version>(), 1..MAX_PEERS)")]
     peer_versions: Vec<Version>,
 }
 
+#[cfg(test)]
 impl PeerVersions {
     /// Convert the arbitrary peer versions into mock peer services.
     ///
@@ -107,12 +119,31 @@ impl PeerVersions {
     }
 }
 
+/// Discover one peer advertising `start_height`, and return its request harness.
+#[cfg(test)]
+fn mock_peer_discovery_with_start_height(
+    start_height: block::Height,
+) -> (
+    impl Stream<Item = Result<Change<PeerSocketAddr, LoadTrackedClient>, BoxError>>,
+    ClientTestHarness,
+) {
+    let (client, harness) = ClientTestHarness::build()
+        .with_version(crate::constants::CURRENT_NETWORK_PROTOCOL_VERSION)
+        .with_start_height(start_height)
+        .finish();
+    let peer_address: PeerSocketAddr = SocketAddr::new([127, 0, 0, 1].into(), 1).into();
+    let discovery =
+        stream::iter([Ok(Change::Insert(peer_address, client.into()))]).chain(stream::pending());
+
+    (discovery, harness)
+}
+
 /// A helper builder type for creating test [`PeerSet`] instances.
 ///
 /// This helps to reduce repeated boilerplate code. Fields that are not set are configured to use
 /// dummy fallbacks.
 #[derive(Default)]
-struct PeerSetBuilder<D, C> {
+pub(crate) struct PeerSetBuilder<D, C> {
     config: Option<Config>,
     discover: Option<D>,
     demand_signal: Option<mpsc::Sender<MorePeers>>,
@@ -121,6 +152,7 @@ struct PeerSetBuilder<D, C> {
     address_book: Option<Arc<std::sync::Mutex<AddressBook>>>,
     minimum_peer_version: Option<MinimumPeerVersion<C>>,
     max_conns_per_ip: Option<usize>,
+    block_gossip_peer_ips: Vec<IpAddr>,
 }
 
 impl PeerSetBuilder<(), ()> {
@@ -131,6 +163,27 @@ impl PeerSetBuilder<(), ()> {
 }
 
 impl<D, C> PeerSetBuilder<D, C> {
+    /// Use the provided [`Config`] when constructing the [`PeerSet`] instance.
+    #[cfg(test)]
+    pub fn with_config(self, config: Config) -> PeerSetBuilder<D, C> {
+        PeerSetBuilder {
+            config: Some(config),
+            ..self
+        }
+    }
+
+    /// Always include these inbound peer IPs in block inventory broadcasts.
+    #[cfg(test)]
+    pub fn with_block_gossip_peer_ips(
+        self,
+        block_gossip_peer_ips: Vec<IpAddr>,
+    ) -> PeerSetBuilder<D, C> {
+        PeerSetBuilder {
+            block_gossip_peer_ips,
+            ..self
+        }
+    }
+
     /// Use the provided `discover` parameter when constructing the [`PeerSet`] instance.
     pub fn with_discover<NewD>(self, discover: NewD) -> PeerSetBuilder<NewD, C> {
         PeerSetBuilder {
@@ -142,6 +195,7 @@ impl<D, C> PeerSetBuilder<D, C> {
             address_book: self.address_book,
             minimum_peer_version: self.minimum_peer_version,
             max_conns_per_ip: self.max_conns_per_ip,
+            block_gossip_peer_ips: self.block_gossip_peer_ips,
         }
     }
 
@@ -159,10 +213,12 @@ impl<D, C> PeerSetBuilder<D, C> {
             address_book: self.address_book,
             minimum_peer_version: Some(minimum_peer_version),
             max_conns_per_ip: self.max_conns_per_ip,
+            block_gossip_peer_ips: self.block_gossip_peer_ips,
         }
     }
 
     /// Use the provided [`MinimumPeerVersion`] instance when constructing the [`PeerSet`] instance.
+    #[cfg(test)]
     pub fn max_conns_per_ip(self, max_conns_per_ip: usize) -> PeerSetBuilder<D, C> {
         assert!(
             max_conns_per_ip > 0,
@@ -178,6 +234,7 @@ impl<D, C> PeerSetBuilder<D, C> {
             address_book: self.address_book,
             minimum_peer_version: self.minimum_peer_version,
             max_conns_per_ip: Some(max_conns_per_ip),
+            block_gossip_peer_ips: self.block_gossip_peer_ips,
         }
     }
 }
@@ -217,6 +274,7 @@ where
 
         let peer_set = PeerSet::new(
             &config,
+            self.block_gossip_peer_ips,
             discover,
             demand_signal,
             handle_rx,
@@ -351,6 +409,7 @@ impl PeerSetGuard {
 
 /// A pair of block height values, where one is before and the other is at or after an arbitrary
 /// network upgrade's activation height.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct BlockHeightPairAcrossNetworkUpgrades {
     /// The network for which the block height values represent heights before and after an
@@ -364,6 +423,7 @@ pub struct BlockHeightPairAcrossNetworkUpgrades {
     pub after_upgrade: block::Height,
 }
 
+#[cfg(test)]
 impl Arbitrary for BlockHeightPairAcrossNetworkUpgrades {
     type Parameters = ();
 

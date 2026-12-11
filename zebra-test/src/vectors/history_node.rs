@@ -240,14 +240,8 @@ mod test {
     fn history_node_test_vectors_unique() {
         let _init_guard = init();
 
-        let mut all_history_nodes = MAINNET_HISTORY_NODES
-            .iter()
-            .map(|(_upgrade, nodes)| nodes.clone())
-            .concat();
-        let mut test_history_nodes = TESTNET_HISTORY_NODES
-            .iter()
-            .map(|(_upgrade, nodes)| nodes.clone())
-            .concat();
+        let mut all_history_nodes = MAINNET_HISTORY_NODES.values().cloned().concat();
+        let mut test_history_nodes = TESTNET_HISTORY_NODES.values().cloned().concat();
         all_history_nodes.append(&mut test_history_nodes);
         let node_count = all_history_nodes.len();
         let node_set: HashSet<_> = all_history_nodes.iter().collect();
