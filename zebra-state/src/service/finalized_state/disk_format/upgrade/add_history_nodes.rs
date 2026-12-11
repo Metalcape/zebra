@@ -20,6 +20,13 @@ use crate::{service::finalized_state::ZebraDb, HashOrHeight};
 
 use super::{super::super::DiskWriteBatch, CancelFormatChange, DiskFormatUpgrade};
 
+/// The number of block heights whose history nodes are written in each database batch.
+const WRITE_BATCH_HEIGHTS: u32 = 10_000;
+
+/// The number of evenly spaced heights checked for each network upgrade by
+/// [`AddHistoryNodes::validate`], in addition to the activation height.
+const VALIDATION_SAMPLES_PER_UPGRADE: u32 = 64;
+
 /// Implements [`DiskFormatUpgrade`] for adding history tree nodes to the database.
 pub struct AddHistoryNodes {
     version: Version,
@@ -144,12 +151,11 @@ impl DiskFormatUpgrade for AddHistoryNodes {
                         "pushing already finalized block into new history tree should succeed",
                     ),
                     None => {
-                        inner_tree = Some(
-                            NonEmptyHistoryTree::from_block(&network, block, roots)
-                                .expect("history tree should exist post-Heartwood"),
-                        );
-                        let t = Option::<NonEmptyHistoryTree>::clone(&inner_tree).unwrap();
-                        t.peaks().iter().map(|n| n.1.clone()).collect::<Vec<_>>()
+                        let tree = NonEmptyHistoryTree::from_block(&network, block, roots)
+                            .expect("history tree should exist post-Heartwood");
+                        let nodes = tree.peaks().values().cloned().collect::<Vec<_>>();
+                        inner_tree = Some(tree);
+                        nodes
                     }
                 };
 
@@ -164,17 +170,30 @@ impl DiskFormatUpgrade for AddHistoryNodes {
                     );
                     index += 1;
                 });
+
+                // Write the nodes in chunks of heights, so the batch doesn't hold every node of a
+                // long network upgrade in memory.
+                if (h - activation_height.0 + 1) % WRITE_BATCH_HEIGHTS == 0 {
+                    zebra_db
+                        .write_batch(std::mem::replace(&mut batch, DiskWriteBatch::new()))
+                        .expect("unexpected database write failure");
+                }
             }
 
-            info!("Adding {} history nodes for upgrade {:?}", index, upgrade);
             zebra_db
                 .write_batch(batch)
                 .expect("unexpected database write failure");
+            info!("Added {} history nodes for upgrade {:?}", index, upgrade);
         }
 
         Ok(())
     }
 
+    /// Checks the stored history nodes against the block header commitments.
+    ///
+    /// This runs at every startup, so it only checks a sample of heights for each network upgrade,
+    /// always including the activation height and the last height. Each check rebuilds the
+    /// history tree from the stored peaks at that height.
     #[allow(clippy::unwrap_in_result)]
     fn validate(
         &self,
@@ -190,122 +209,60 @@ impl DiskFormatUpgrade for AddHistoryNodes {
             return Ok(Ok(()));
         }
 
-        let tip_height_option = zebra_db.finalized_tip_height();
-        if tip_height_option.is_none() {
+        let Some(tip_height) = zebra_db.finalized_tip_height() else {
             if zebra_db.last_history_node_index().is_some() {
                 return Ok(Err(
                     "History nodes must not exist if there is no finalized block".to_owned(),
                 ));
-            } else {
-                // There is nothing to do
-                return Ok(Ok(()));
             }
-        }
 
-        let height = tip_height_option.expect("Tip height must exist here");
+            // There is nothing to do
+            return Ok(Ok(()));
+        };
 
-        // Iterate through all blocks from Heartwood activation up to the chain tip.
-        // For each block, build the history tree from its peaks, and check the hash
-        // against the block header commitment.
         for (upgrade, activation_height_option) in upgrades_with_history.iter() {
-            // Return early if the upgrade is cancelled.
-            if !matches!(cancel_receiver.try_recv(), Err(TryRecvError::Empty)) {
-                return Err(CancelFormatChange);
-            }
-
             // We reached a future upgrade, or the upgrade is not available
-            if activation_height_option.is_none() {
+            let Some(activation_height) = *activation_height_option else {
                 break;
-            }
-
-            let activation_height = activation_height_option.unwrap();
+            };
 
             // We reached the tip
-            if height < activation_height {
+            if tip_height < activation_height {
                 break;
             }
-
-            let activation_node = zebra_db
-                .history_node(HistoryNodeIndex {
-                    upgrade: *upgrade,
-                    index: 0,
-                })
-                .expect("The activation height history node should exist");
-
-            let peaks_at_activation = BTreeMap::from([(0, activation_node)]);
-
-            let mut inner_tree: Option<NonEmptyHistoryTree> = Some(
-                NonEmptyHistoryTree::from_cache(
-                    &network,
-                    1,
-                    peaks_at_activation,
-                    activation_height,
-                )
-                .expect("activation height history tree should be valid"),
-            );
 
             let last_block_height = upgrade
                 .next_upgrade()
                 .and_then(|u| u.activation_height(&network).map(|h| h - 1))
                 .flatten()
-                .unwrap_or(height)
-                .min(height);
+                .unwrap_or(tip_height)
+                .min(tip_height);
 
-            for h in activation_height.0..last_block_height.0 {
+            for height in sample_heights(
+                activation_height,
+                last_block_height,
+                VALIDATION_SAMPLES_PER_UPGRADE,
+            ) {
                 // Return early if the upgrade is cancelled.
                 if !matches!(cancel_receiver.try_recv(), Err(TryRecvError::Empty)) {
                     return Err(CancelFormatChange);
                 }
 
-                let height = Height(h);
+                let history_tree = match tree_from_nodes(
+                    zebra_db,
+                    &network,
+                    *upgrade,
+                    activation_height,
+                    height,
+                ) {
+                    Ok(tree) => tree,
+                    Err(e) => return Ok(Err(e)),
+                };
 
-                // Get the next block which contains the tree commitment
-                let next_block = zebra_db
-                    .block(HashOrHeight::Height(Height(h + 1)))
-                    .expect("finalized blocks have complete primary data")
-                    .expect("next block within upgrade range must exist");
-
-                // Update the inner tree with the new peaks after activation
-                if h > activation_height.0 {
-                    inner_tree =
-                        update_inner_tree(zebra_db, inner_tree, &network, *upgrade, height);
-                }
-
-                // Compare hashes and return an error if they do not match
-                let new_tree = HistoryTree::from(inner_tree.clone());
                 if let Err(e) =
-                    compare_hashes(&network, *upgrade, height, new_tree.into(), next_block)
+                    check_tree_at_height(zebra_db, &network, *upgrade, height, history_tree)
                 {
                     return Ok(Err(e));
-                }
-            }
-
-            // Compare the next upgrade's activation block commitment with the full
-            // history tree root hash of this upgrade. This can only be done if
-            // the next network upgrade exists, its height is known and the activation
-            // block is available.
-            if let Some(next_activation_height) = upgrade
-                .next_upgrade()
-                .and_then(|upgrade| upgrade.activation_height(&network))
-            {
-                inner_tree =
-                    update_inner_tree(zebra_db, inner_tree, &network, *upgrade, last_block_height);
-                let history_tree = HistoryTree::from(inner_tree);
-                if let Some(next_activation_block) = zebra_db
-                    .block(HashOrHeight::Height(next_activation_height))
-                    .expect("finalized blocks have complete primary data")
-                {
-                    if let Err(e) = compare_hashes(
-                        &network,
-                        upgrade
-                            .next_upgrade()
-                            .expect("next upgrade must exist here"),
-                        next_activation_height,
-                        history_tree.into(),
-                        next_activation_block,
-                    ) {
-                        return Ok(Err(e));
-                    }
                 }
             }
 
@@ -313,6 +270,108 @@ impl DiskFormatUpgrade for AddHistoryNodes {
         }
 
         Ok(Ok(()))
+    }
+}
+
+/// Returns up to `samples + 1` heights spread evenly from `first` to `last`, both included.
+fn sample_heights(first: Height, last: Height, samples: u32) -> Vec<Height> {
+    let span = last.0.saturating_sub(first.0);
+    let samples = samples.clamp(1, span.max(1));
+
+    let mut heights: Vec<Height> = (0..=samples)
+        .map(|i| {
+            let offset = u64::from(span) * u64::from(i) / u64::from(samples);
+            let offset =
+                u32::try_from(offset).expect("offset is at most span, which is a u32 value");
+            Height(first.0 + offset)
+        })
+        .collect();
+    heights.dedup();
+
+    heights
+}
+
+/// Rebuilds the history tree of `upgrade` at `height` from the peaks stored in the database.
+///
+/// Returns an error if a peak is missing.
+#[allow(clippy::unwrap_in_result)]
+fn tree_from_nodes(
+    zebra_db: &ZebraDb,
+    network: &Network,
+    upgrade: NetworkUpgrade,
+    activation_height: Height,
+    height: Height,
+) -> Result<HistoryTree, String> {
+    let missing_node = |index| format!("missing history node {index} for {upgrade}");
+
+    let activation_node = zebra_db
+        .history_node(HistoryNodeIndex { upgrade, index: 0 })
+        .ok_or_else(|| missing_node(0))?;
+    let activation_tree: HistoryTree = NonEmptyHistoryTree::from_cache(
+        network,
+        1,
+        BTreeMap::from([(0, activation_node)]),
+        activation_height,
+    )
+    .map_err(|e| format!("invalid activation history node for {upgrade}: {e}"))?
+    .into();
+
+    let peak_ids = activation_tree
+        .peaks_at(height)
+        .expect("height is at or after the upgrade's activation height");
+    let size = activation_tree
+        .node_count_at(height)
+        .expect("height is at or after the upgrade's activation height");
+
+    let peaks = peak_ids
+        .into_iter()
+        .map(|index| {
+            zebra_db
+                .history_node(HistoryNodeIndex { upgrade, index })
+                .map(|node| (index, node))
+                .ok_or_else(|| missing_node(index))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+
+    NonEmptyHistoryTree::from_cache(network, size, peaks, height)
+        .map(HistoryTree::from)
+        .map_err(|e| format!("invalid history nodes for {upgrade} at height {height:?}: {e}"))
+}
+
+/// Checks the history tree rebuilt at `height` against the commitment in the next block.
+///
+/// If `height` is the finalized tip, there is no next block yet, so the tree is checked against
+/// the history tree stored for the tip instead. If the tip moved while checking, the check is
+/// skipped, because the next block is checked by the next validation.
+#[allow(clippy::unwrap_in_result)]
+fn check_tree_at_height(
+    zebra_db: &ZebraDb,
+    network: &Network,
+    upgrade: NetworkUpgrade,
+    height: Height,
+    history_tree: HistoryTree,
+) -> Result<(), String> {
+    let next_height = (height + 1).expect("height is at or below the finalized tip");
+
+    if let Some(next_block) = zebra_db
+        .block(HashOrHeight::Height(next_height))
+        .expect("finalized blocks have complete primary data")
+    {
+        return compare_hashes(network, upgrade, height, history_tree.into(), next_block);
+    }
+
+    let stored_tree = zebra_db.history_tree();
+    match stored_tree.as_ref().as_ref() {
+        Some(stored) if stored.current_height() == height => {
+            if Some(stored.hash()) == history_tree.hash() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "History tree hash mismatch for {upgrade} at the tip height {height:?}"
+                ))
+            }
+        }
+        _ => Ok(()),
     }
 }
 
@@ -349,39 +408,6 @@ fn upgrades_with_history(db: &ZebraDb) -> Vec<(NetworkUpgrade, Option<Height>)> 
                 }
             })
         })
-}
-
-fn update_inner_tree(
-    zebra_db: &ZebraDb,
-    tree: Option<NonEmptyHistoryTree>,
-    network: &Network,
-    upgrade: NetworkUpgrade,
-    height: Height,
-) -> Option<NonEmptyHistoryTree> {
-    let history_tree = HistoryTree::from(tree);
-    let current_peak_ids = history_tree.peaks_at(height)?;
-
-    let peaks = current_peak_ids
-        .iter()
-        .map(|id| {
-            (
-                *id,
-                zebra_db
-                    .history_node(HistoryNodeIndex {
-                        upgrade,
-                        index: *id,
-                    })
-                    .expect("history node should exist"),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-
-    let size = history_tree.node_count_at(height)?;
-
-    Some(
-        NonEmptyHistoryTree::from_cache(network, size, peaks, height)
-            .expect("history tree should be valid"),
-    )
 }
 
 fn get_hashes(
@@ -437,5 +463,27 @@ fn compare_hashes(
             }
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_heights_includes_both_ends() {
+        let _init_guard = zebra_test::init();
+
+        assert_eq!(sample_heights(Height(5), Height(5), 64), vec![Height(5)]);
+        assert_eq!(
+            sample_heights(Height(5), Height(8), 64),
+            vec![Height(5), Height(6), Height(7), Height(8)],
+        );
+
+        let heights = sample_heights(Height(1_000), Height(2_000_000), 64);
+        assert_eq!(heights.len(), 65);
+        assert_eq!(heights.first(), Some(&Height(1_000)));
+        assert_eq!(heights.last(), Some(&Height(2_000_000)));
+        assert!(heights.windows(2).all(|w| w[0] < w[1]));
     }
 }
