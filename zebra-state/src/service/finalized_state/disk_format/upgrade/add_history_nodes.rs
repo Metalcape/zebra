@@ -186,15 +186,20 @@ impl DiskFormatUpgrade for AddHistoryNodes {
             info!("Added {} history nodes for upgrade {:?}", index, upgrade);
         }
 
+        // This upgrade runs once per database, so check every height here. `validate` runs at
+        // every startup and only checks a sample of heights.
+        info!("Checking every history node written by the upgrade");
+        check_history_nodes(zebra_db, cancel_receiver, HeightsToCheck::All)?
+            .unwrap_or_else(|e| panic!("history nodes written by the upgrade are invalid: {e}"));
+
         Ok(())
     }
 
-    /// Checks the stored history nodes against the block header commitments.
+    /// Checks a sample of the stored history nodes against the block header commitments.
     ///
-    /// This runs at every startup, so it only checks a sample of heights for each network upgrade,
-    /// always including the activation height and the last height. Each check rebuilds the
-    /// history tree from the stored peaks at that height.
-    #[allow(clippy::unwrap_in_result)]
+    /// This runs at every startup, so it only checks [`VALIDATION_SAMPLES_PER_UPGRADE`] heights
+    /// for each network upgrade. [`AddHistoryNodes::run`] checks every height once, after
+    /// writing the nodes.
     fn validate(
         &self,
         zebra_db: &ZebraDb,
@@ -202,75 +207,108 @@ impl DiskFormatUpgrade for AddHistoryNodes {
     ) -> Result<Result<(), String>, CancelFormatChange> {
         info!("Checking history nodes database upgrade");
 
-        let network = zebra_db.network().clone();
-        let upgrades_with_history = upgrades_with_history(zebra_db);
-        if upgrades_with_history.is_empty() {
-            // There is nothing to do
-            return Ok(Ok(()));
+        check_history_nodes(
+            zebra_db,
+            cancel_receiver,
+            HeightsToCheck::Sample(VALIDATION_SAMPLES_PER_UPGRADE),
+        )
+    }
+}
+
+/// The heights checked for each network upgrade by [`check_history_nodes`].
+#[derive(Copy, Clone, Debug)]
+enum HeightsToCheck {
+    /// Every height from the activation height to the last height.
+    All,
+
+    /// This number of evenly spaced heights, plus the activation height.
+    Sample(u32),
+}
+
+/// The number of checked heights between progress logs, when checking every height.
+const CHECK_PROGRESS_INTERVAL: usize = 100_000;
+
+/// Checks the stored history nodes against the block header commitments.
+///
+/// Each check rebuilds the history tree from the stored peaks at a height, and compares its root
+/// with the commitment in the next block.
+#[allow(clippy::unwrap_in_result)]
+fn check_history_nodes(
+    zebra_db: &ZebraDb,
+    cancel_receiver: &Receiver<CancelFormatChange>,
+    heights_to_check: HeightsToCheck,
+) -> Result<Result<(), String>, CancelFormatChange> {
+    let network = zebra_db.network().clone();
+    let upgrades_with_history = upgrades_with_history(zebra_db);
+    if upgrades_with_history.is_empty() {
+        // There is nothing to do
+        return Ok(Ok(()));
+    }
+
+    let Some(tip_height) = zebra_db.finalized_tip_height() else {
+        if zebra_db.last_history_node_index().is_some() {
+            return Ok(Err(
+                "History nodes must not exist if there is no finalized block".to_owned(),
+            ));
         }
 
-        let Some(tip_height) = zebra_db.finalized_tip_height() else {
-            if zebra_db.last_history_node_index().is_some() {
-                return Ok(Err(
-                    "History nodes must not exist if there is no finalized block".to_owned(),
-                ));
-            }
+        // There is nothing to do
+        return Ok(Ok(()));
+    };
 
-            // There is nothing to do
-            return Ok(Ok(()));
+    for (upgrade, activation_height_option) in upgrades_with_history.iter() {
+        // We reached a future upgrade, or the upgrade is not available
+        let Some(activation_height) = *activation_height_option else {
+            break;
         };
 
-        for (upgrade, activation_height_option) in upgrades_with_history.iter() {
-            // We reached a future upgrade, or the upgrade is not available
-            let Some(activation_height) = *activation_height_option else {
-                break;
-            };
+        // We reached the tip
+        if tip_height < activation_height {
+            break;
+        }
 
-            // We reached the tip
-            if tip_height < activation_height {
-                break;
+        let last_block_height = upgrade
+            .next_upgrade()
+            .and_then(|u| u.activation_height(&network).map(|h| h - 1))
+            .flatten()
+            .unwrap_or(tip_height)
+            .min(tip_height);
+
+        let heights: Box<dyn Iterator<Item = Height>> = match heights_to_check {
+            HeightsToCheck::All => {
+                Box::new((activation_height.0..=last_block_height.0).map(Height))
+            }
+            HeightsToCheck::Sample(samples) => {
+                Box::new(sample_heights(activation_height, last_block_height, samples).into_iter())
+            }
+        };
+
+        for (checked, height) in heights.enumerate() {
+            // Return early if the upgrade is cancelled.
+            if !matches!(cancel_receiver.try_recv(), Err(TryRecvError::Empty)) {
+                return Err(CancelFormatChange);
             }
 
-            let last_block_height = upgrade
-                .next_upgrade()
-                .and_then(|u| u.activation_height(&network).map(|h| h - 1))
-                .flatten()
-                .unwrap_or(tip_height)
-                .min(tip_height);
+            if checked > 0 && checked % CHECK_PROGRESS_INTERVAL == 0 {
+                info!(?height, %upgrade, "checked {checked} history node heights");
+            }
 
-            for height in sample_heights(
-                activation_height,
-                last_block_height,
-                VALIDATION_SAMPLES_PER_UPGRADE,
-            ) {
-                // Return early if the upgrade is cancelled.
-                if !matches!(cancel_receiver.try_recv(), Err(TryRecvError::Empty)) {
-                    return Err(CancelFormatChange);
-                }
-
-                let history_tree = match tree_from_nodes(
-                    zebra_db,
-                    &network,
-                    *upgrade,
-                    activation_height,
-                    height,
-                ) {
+            let history_tree =
+                match tree_from_nodes(zebra_db, &network, *upgrade, activation_height, height) {
                     Ok(tree) => tree,
                     Err(e) => return Ok(Err(e)),
                 };
 
-                if let Err(e) =
-                    check_tree_at_height(zebra_db, &network, *upgrade, height, history_tree)
-                {
-                    return Ok(Err(e));
-                }
+            if let Err(e) = check_tree_at_height(zebra_db, &network, *upgrade, height, history_tree)
+            {
+                return Ok(Err(e));
             }
-
-            info!("Verified history nodes for {}", upgrade);
         }
 
-        Ok(Ok(()))
+        info!("Verified history nodes for {}", upgrade);
     }
+
+    Ok(Ok(()))
 }
 
 /// Returns up to `samples + 1` heights spread evenly from `first` to `last`, both included.
