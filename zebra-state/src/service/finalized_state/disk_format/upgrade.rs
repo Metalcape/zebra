@@ -574,13 +574,39 @@ impl DbFormatChange {
             if upgrade.needs_migration() {
                 let timer = CodeTimer::start();
 
+                // Research build: log the duration of each upgrade phase with sub-second
+                // precision. (`CodeTimer` only logs at info level after 5 minutes, in whole seconds.)
+                let prepare_start = std::time::Instant::now();
                 upgrade.prepare(initial_tip_height, db, cancel_receiver, older_disk_version)?;
+                let prepare_time = prepare_start.elapsed();
+
+                let run_start = std::time::Instant::now();
                 upgrade.run(initial_tip_height, db, cancel_receiver)?;
+                let run_time = run_start.elapsed();
 
                 // Before marking the state as upgraded, check that the upgrade completed successfully.
+                let validate_start = std::time::Instant::now();
                 upgrade
                     .validate(db, cancel_receiver)?
                     .expect("db should be valid after upgrade");
+                let validate_time = validate_start.elapsed();
+
+                let total_time = prepare_time + run_time + validate_time;
+                info!(
+                    upgrade = upgrade.description(),
+                    version = %upgrade.version(),
+                    %older_disk_version,
+                    ?initial_tip_height,
+                    prepare_secs = prepare_time.as_secs_f64(),
+                    run_secs = run_time.as_secs_f64(),
+                    validate_secs = validate_time.as_secs_f64(),
+                    total_secs = total_time.as_secs_f64(),
+                    "database format upgrade timing"
+                );
+                metrics::gauge!("state.format_upgrade.run.duration_seconds")
+                    .set(run_time.as_secs_f64());
+                metrics::gauge!("state.format_upgrade.total.duration_seconds")
+                    .set(total_time.as_secs_f64());
 
                 timer.finish_desc(upgrade.description());
             }
