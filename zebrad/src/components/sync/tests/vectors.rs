@@ -1081,3 +1081,26 @@ fn setup() -> (
         mock_chain_tip_sender,
     )
 }
+
+/// Legacy research build: Mainnet stops at the last hard-coded checkpoint,
+/// which must be an NU6.1 block, and other networks are not limited.
+#[test]
+fn legacy_stop_height_is_last_nu6_1_checkpoint() {
+    use zebra_chain::parameters::{Network, NetworkUpgrade};
+
+    let mainnet = Network::Mainnet;
+    let stop_height =
+        sync::legacy_stop_height(&mainnet).expect("Mainnet always has a legacy stop height");
+
+    assert_eq!(stop_height, mainnet.checkpoint_list().max_height());
+    assert_eq!(
+        NetworkUpgrade::current(&mainnet, stop_height),
+        NetworkUpgrade::Nu6_1,
+        "the legacy stop height must be inside NU6.1"
+    );
+
+    assert_eq!(
+        sync::legacy_stop_height(&Network::new_default_testnet()),
+        None
+    );
+}
