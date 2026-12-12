@@ -21,6 +21,7 @@ use tower::{
 use zebra_chain::{
     block::{self, Height, HeightDiff},
     chain_tip::ChainTip,
+    parameters::{Network, NetworkKind},
 };
 use zebra_network::{self as zn, PeerSocketAddr};
 use zebra_state as zs;
@@ -336,6 +337,10 @@ where
     /// The largest block height for the checkpoint verifier, based on the current config.
     max_checkpoint_height: Height,
 
+    /// Legacy research build: the syncer stops downloading blocks once the state tip
+    /// reaches this height. See [`legacy_stop_height`].
+    legacy_stop_height: Option<Height>,
+
     /// The configured checkpoint verification concurrency limit, after applying the minimum limit.
     checkpoint_verify_concurrency_limit: usize,
 
@@ -492,6 +497,14 @@ where
         let (past_lookahead_limit_sender, past_lookahead_limit_receiver) = watch::channel(false);
         let past_lookahead_limit_receiver = zs::WatchReceiver::new(past_lookahead_limit_receiver);
 
+        let legacy_stop_height = legacy_stop_height(&config.network.network);
+        if let Some(legacy_stop_height) = legacy_stop_height {
+            info!(
+                ?legacy_stop_height,
+                "legacy build: the syncer will stop at the last hard-coded checkpoint"
+            );
+        }
+
         let downloads = Box::pin(Downloads::new(
             block_network,
             verifier,
@@ -502,11 +515,13 @@ where
                 full_verify_concurrency_limit,
             ),
             max_checkpoint_height,
+            legacy_stop_height,
         ));
 
         let new_syncer = Self {
             genesis_hash: config.network.network.genesis_hash(),
             max_checkpoint_height,
+            legacy_stop_height,
             checkpoint_verify_concurrency_limit,
             full_verify_concurrency_limit,
             tip_network,
@@ -529,7 +544,26 @@ where
         // due to protocol limitations
         self.request_genesis().await?;
 
+        let mut logged_legacy_stop = false;
+
         loop {
+            if self.is_at_legacy_stop_height() {
+                // Don't run any more syncs, so the sync status never reports that Zebra is
+                // close to the network chain tip (which would activate the mempool).
+                if !logged_legacy_stop {
+                    info!(
+                        legacy_stop_height = ?self.legacy_stop_height,
+                        state_tip = ?self.latest_chain_tip.best_tip_height(),
+                        "legacy build: reached the stop height, not syncing any more blocks"
+                    );
+                    logged_legacy_stop = true;
+                }
+                self.downloads.cancel_all();
+                self.update_metrics();
+                sleep(SYNC_RESTART_DELAY).await;
+                continue;
+            }
+
             if self.try_to_sync().await.is_err() {
                 self.downloads.cancel_all();
             }
@@ -577,6 +611,11 @@ where
         self.update_metrics();
 
         while !self.prospective_tips.is_empty() || !extra_hashes.is_empty() {
+            if self.is_at_legacy_stop_height() {
+                info!("legacy build: reached the stop height, ending sync");
+                return Ok(());
+            }
+
             // Avoid hangs due to service readiness or other internal operations
             extra_hashes = timeout(BLOCK_VERIFY_TIMEOUT, self.try_to_sync_once(extra_hashes))
                 .await
@@ -1065,6 +1104,18 @@ where
         Ok(extra_hashes)
     }
 
+    /// Returns true if this is a legacy build with a stop height,
+    /// and the state tip has reached that height.
+    fn is_at_legacy_stop_height(&self) -> bool {
+        match (
+            self.legacy_stop_height,
+            self.latest_chain_tip.best_tip_height(),
+        ) {
+            (Some(stop_height), Some(tip_height)) => tip_height >= stop_height,
+            _ => false,
+        }
+    }
+
     /// The configured lookahead limit, based on the currently verified height,
     /// and the number of hashes we haven't queued yet.
     fn lookahead_limit(&self, new_hashes: usize) -> usize {
@@ -1201,6 +1252,13 @@ where
                 debug!(error = ?e, "block verification was cancelled, continuing");
                 false
             }
+            BlockDownloadVerifyError::AboveLegacyStopHeight { .. } => {
+                debug!(
+                    error = ?e,
+                    "block height is above the legacy stop height, continuing"
+                );
+                false
+            }
             BlockDownloadVerifyError::BehindTipHeightLimit { .. } => {
                 debug!(
                     error = ?e,
@@ -1255,4 +1313,15 @@ where
             }
         }
     }
+}
+
+/// Legacy research build: returns the height where Mainnet syncing stops.
+///
+/// This build is frozen at the NU6.1 network upgrade, so it can't validate blocks
+/// from later network upgrades. Instead of following the current chain, it syncs up to the
+/// last hard-coded Mainnet checkpoint (which is an NU6.1 block), and stays there.
+///
+/// Other networks are not limited.
+pub fn legacy_stop_height(network: &Network) -> Option<Height> {
+    (network.kind() == NetworkKind::Mainnet).then(|| network.checkpoint_list().max_height())
 }

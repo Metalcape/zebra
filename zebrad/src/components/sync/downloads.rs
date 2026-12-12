@@ -110,6 +110,14 @@ pub enum BlockDownloadVerifyError {
         hash: block::Hash,
     },
 
+    /// Legacy research build: a downloaded block was above the legacy stop height.
+    /// The block is dropped, and the syncer continues.
+    #[error("downloaded block was above the legacy stop height: {height:?} {hash:?}")]
+    AboveLegacyStopHeight {
+        height: block::Height,
+        hash: block::Hash,
+    },
+
     #[error("downloaded block was too far behind the chain tip: {height:?} {hash:?}")]
     BehindTipHeightLimit {
         height: block::Height,
@@ -203,6 +211,9 @@ where
     /// The largest block height for the checkpoint verifier, based on the current config.
     max_checkpoint_height: Height,
 
+    /// Legacy research build: blocks above this height are dropped.
+    legacy_stop_height: Option<Height>,
+
     // Shared syncer state
     //
     /// Sender that is set to `true` when the downloader is past the lookahead limit.
@@ -290,6 +301,7 @@ where
     /// Uses the `latest_chain_tip` and `lookahead_limit` to drop blocks
     /// that are too far ahead of the current state tip.
     /// Uses `max_checkpoint_height` to work around a known block timeout (#5125).
+    /// Drops blocks above `legacy_stop_height`, if it is set.
     ///
     /// The [`Downloads`] stream is agnostic to the network policy, so retry and
     /// timeout limits should be applied to the `network` service passed into
@@ -301,6 +313,7 @@ where
         past_lookahead_limit_sender: watch::Sender<bool>,
         lookahead_limit: usize,
         max_checkpoint_height: Height,
+        legacy_stop_height: Option<Height>,
     ) -> Self {
         let past_lookahead_limit_receiver =
             zs::WatchReceiver::new(past_lookahead_limit_sender.subscribe());
@@ -311,6 +324,7 @@ where
             latest_chain_tip,
             lookahead_limit,
             max_checkpoint_height,
+            legacy_stop_height,
             past_lookahead_limit_sender: Arc::new(std::sync::Mutex::new(
                 past_lookahead_limit_sender,
             )),
@@ -357,6 +371,7 @@ where
 
         let lookahead_limit = self.lookahead_limit;
         let max_checkpoint_height = self.max_checkpoint_height;
+        let legacy_stop_height = self.legacy_stop_height;
 
         let past_lookahead_limit_sender = self.past_lookahead_limit_sender.clone();
         let past_lookahead_limit_receiver = self.past_lookahead_limit_receiver.clone();
@@ -450,6 +465,11 @@ where
 
                     return Err(BlockDownloadVerifyError::InvalidHeight { hash });
                 };
+
+                if legacy_stop_height.is_some_and(|stop_height| block_height > stop_height) {
+                    metrics::counter!("sync.legacy.stop.height.dropped.block.count").increment(1);
+                    Err(BlockDownloadVerifyError::AboveLegacyStopHeight { height: block_height, hash })?;
+                }
 
                 if block_height > lookahead_drop_height {
                     Err(BlockDownloadVerifyError::AboveLookaheadHeightLimit { height: block_height, hash })?;

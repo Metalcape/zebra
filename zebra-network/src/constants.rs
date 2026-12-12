@@ -340,8 +340,11 @@ pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 ///
 /// This version of Zebra draws the current network protocol version from
 /// [ZIP-255](https://zips.z.cash/zip-0255).
-// TODO: Update this constant to the correct value after NU7 activation (see NU deployment ZIPs),
-pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_140);
+// Legacy research build: advertise the same version as current Zebra releases, so that
+// up-to-date peers (which require at least the NU7 version) accept our connections.
+// This build only downloads blocks up to its last NU6.1 checkpoint, using messages that
+// have not changed, and ignores unknown message commands.
+pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_200);
 // pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_150); // NU7 Testnet.
 // pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_160); // NU7 Mainnet.
 
